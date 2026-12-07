@@ -1,0 +1,20 @@
+name: Market terminal CI
+on:
+  pull_request:
+    paths: ['market_*.py','test_market_core.py','requirements-market.txt','.github/workflows/market-terminal-ci.yml']
+  push:
+    paths: ['market_*.py','test_market_core.py','requirements-market.txt','.github/workflows/market-terminal-ci.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-market.txt pytest
+      - run: python -m py_compile market_terminal.py market_core.py
+      - run: python -m pytest -q test_market_core.py
