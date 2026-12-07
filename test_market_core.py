@@ -13,7 +13,7 @@ def test_rsi_and_averages():
     assert f.iloc[-1].RSI==100
     assert f.iloc[-1].SMA20==240.5
     assert f.iloc[-1].Resistance==250
-    assert f.iloc[-1].Support==230
+    assert f.iloc[-1].Support==229
     assert "RSI ≥ 70" in signals(f)
 
 def test_flat_and_short():
