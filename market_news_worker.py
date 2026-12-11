@@ -11,9 +11,42 @@ def read(url,headers=None):
         if len(data)>2000000: raise ValueError("response limit")
         return data
 
-def scan(entry):
+def sec_index():
+    # EDGAR public API; a contact-bearing User-Agent must be configured by operator.
+    agent=os.getenv("SEC_USER_AGENT","")
+    if not agent or "@" not in agent: return {},None
+    headers={"User-Agent":agent,"Accept":"application/json"}
+    try:
+        data=json.loads(read("https://www.sec.gov/files/company_tickers.json",headers))
+        return {v["ticker"].upper():v for v in data.values()},headers
+    except Exception: return {},None
+
+def sec_rows(entry,index,headers):
+    if not headers: return []
+    match=index.get(entry.get("sec_symbol",entry["symbol"]).upper())
+    if not match: return []
+    cik=int(match["cik_str"])
+    data=json.loads(read(f"https://data.sec.gov/submissions/CIK{cik:010d}.json",headers))
+    recent=data["filings"]["recent"]
+    rows=[]
+    for i,form in enumerate(recent["form"][:40]):
+        if form not in {"8-K","6-K","10-Q","10-K","20-F","40-F","S-1","F-1","8-K/A","6-K/A"}: continue
+        accession=recent["accessionNumber"][i]
+        document=recent["primaryDocument"][i]
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+",document): continue
+        p=recent["acceptanceDateTime"][i]
+        if not p or not p.endswith("Z"): continue
+        published=dt.datetime.fromisoformat(p.replace("Z","+00:00")).isoformat(timespec="seconds")
+        url=f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-','')}/{document}"
+        title=f'{data["name"]} – Form {form} ({accession})'
+        rows.append(dict(title=title,url=url,published_at=published,first_seen=stamp(),source="market_news",category="finans",topic=topic(title),signal=None))
+    return rows
+
+def scan(entry,index=None,headers=None):
     symbol=entry["symbol"]
     rows=[]
+    try: rows.extend(sec_rows(entry,index or {},headers))
+    except Exception: pass
     # Only explicitly configured official publisher RSS feeds are accepted.
     for url in entry.get("official_feeds",[]):
         if urlsplit(url).scheme!="https": continue
@@ -30,7 +63,8 @@ def notify_ntfy(db,message,key):
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}",name) or not token:
         return False
     k=digest(key+"ntfy")
-    if db.q("SELECT 1 FROM radar_deliveries WHERE id=?",(k,)).fetchone(): return True
+    previous=db.q("SELECT status FROM radar_deliveries WHERE id=?",(k,)).fetchone()
+    if previous: return previous[0]=="sent"
     db.q("INSERT INTO radar_deliveries VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",(k,"ntfy",stamp(),"pending",None))
     db.c.commit()
     status="unverified"; receipt=None
@@ -71,7 +105,8 @@ def calendar(events):
 
 def main():
     raw=os.getenv("MARKET_WATCHLIST_JSON")
-    if not raw or not os.getenv("DATABASE_URL"): raise RuntimeError("private configuration missing")
+    if not raw: raise RuntimeError("MARKET_WATCHLIST_JSON missing")
+    if not os.getenv("DATABASE_URL"): raise RuntimeError("DATABASE_URL missing")
     config=json.loads(raw)
     entries=config["watchlist"]
     if not entries or len(entries)>500: raise ValueError("invalid watchlist")
@@ -82,8 +117,9 @@ def main():
         if db.q("SELECT COUNT(*) FROM radar_items").fetchone()[0]>=150000: raise RuntimeError("item budget limit")
         now=dt.datetime.now(UTC); cutoff=now-dt.timedelta(hours=24)
         added=alerts=failures=0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            for symbol,rows in pool.map(scan,entries):
+        index,headers=sec_index()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for symbol,rows in pool.map(lambda entry: scan(entry,index,headers),entries):
                 if not rows: failures+=1
                 for row in rows:
                     p=row["published_at"]
@@ -104,4 +140,5 @@ if __name__=="__main__":
     try: main()
     except Exception as exc:
         print("Market radar failed:",type(exc).__name__)
+        if isinstance(exc,RuntimeError) and str(exc) in {"MARKET_WATCHLIST_JSON missing","DATABASE_URL missing","calendar credentials missing","no usable feed results","unexpected database identity"}: print(str(exc))
         raise SystemExit(1)
