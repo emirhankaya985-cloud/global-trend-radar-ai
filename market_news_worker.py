@@ -359,6 +359,58 @@ def calendar(events):
     if totals["rejected"]: totals["status"]="partial"
     return totals
 
+
+def macro_events():
+    """Read the official CPI release dates and FOMC meeting calendar; no estimates."""
+    from html import unescape
+    from zoneinfo import ZoneInfo
+    bls="https://www.bls.gov/schedule/news_release/cpi.htm"
+    fed="https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    today=dt.datetime.now(ZoneInfo("America/New_York")).date()
+    horizon=today+dt.timedelta(days=365)
+    events=[]; status={}
+    def plain(body):
+        return " ".join(unescape(re.sub(r"<[^>]+>"," ",body.decode("utf-8","replace"))).split())
+    def add(symbol,title,day,url):
+        if today<=day<=horizon:
+            events.append(dict(symbol=symbol,title=title,date=day.isoformat(),url=url,verified=True))
+    try:
+        body=plain(read(bls,{"User-Agent":"PrivateMarketRadar/1.0","Accept":"text/html"}))
+        matches=re.findall(r"\b([A-Za-z]+)\s+(20\d{2})\s+([A-Za-z]+)\.?\s+(\d{1,2}),\s*(20\d{2})\s+0?8:30\s+AM\b",body)
+        months={"jan":1,"feb":2,"mar":3,"apr":4,"may":5,"jun":6,"jul":7,"aug":8,"sep":9,"oct":10,"nov":11,"dec":12}
+        if not matches: raise ValueError("no CPI schedule")
+        n=0
+        for ref,refyear,month,day,year in matches:
+            if month[:3].lower() not in months or ref[:3].lower() not in months: continue
+            d=dt.date(int(year),months[month[:3].lower()],int(day))
+            add("CPI","ABD tüketici enflasyonu – "+ref+" "+refyear,d,bls);n+=1
+        status["cpi"]="ok" if n else "empty"
+    except Exception: status["cpi"]="error"
+    try:
+        body=plain(read(fed,{"User-Agent":"PrivateMarketRadar/1.0","Accept":"text/html"}))
+        months={"January":1,"February":2,"March":3,"April":4,"May":5,"June":6,"July":7,"August":8,"September":9,"October":10,"November":11,"December":12}
+        sections=list(re.finditer(r"\b(20\d{2}) FOMC Meetings\b",body))
+        n=0
+        for i,section in enumerate(sections):
+            year=int(section.group(1))
+            if year<today.year or year>horizon.year: continue
+            end=sections[i+1].start() if i+1<len(sections) else len(body)
+            text=body[section.end():end]
+            text=re.split(r"Note:|Back to Top|Last Update:",text,maxsplit=1)[0]
+            matches=list(re.finditer(r"\b("+"|".join(months)+r")\s+(\d{1,2})\s*[-–]\s*(\d{1,2})\b",text))
+            for j,m in enumerate(matches):
+                month,first,last=m.groups()
+                if int(last)<int(first): continue
+                day=dt.date(year,months[month],int(last))
+                segment=text[m.end():matches[j+1].start() if j+1<len(matches) else len(text)]
+                strategy=bool(re.search(r"Monetary Policy Strategy Meeting",segment,re.I))
+                title="Para politikası strateji toplantısı (planlanan)" if strategy else "FOMC faiz kararı (planlanan)"
+                add("FED",title,day,fed);n+=1
+        status["fed"]="ok" if n else "empty"
+    except Exception: status["fed"]="error"
+    return events,status
+
+
 def main():
     raw=os.getenv("MARKET_WATCHLIST_JSON")
     if not raw: raise RuntimeError("MARKET_WATCHLIST_JSON missing")
@@ -396,6 +448,9 @@ def main():
                     if db.add(row):
                         added+=1;db.c.commit()
         print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers),"shared_publisher_feeds_ok":shared_feeds_ok}))
+        macro,macro_status=macro_events()
+        events.extend(macro)
+        print(json.dumps({"macro_sources":macro_status,"macro_candidates":len(macro)}))
         print(json.dumps({"calendar":calendar(events)}))
         if failures: raise RuntimeError("one or more symbols have no reachable source")
     finally: db.close()
