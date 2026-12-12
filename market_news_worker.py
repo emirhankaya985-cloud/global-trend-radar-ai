@@ -263,7 +263,7 @@ def issuer_events(entry,metadata):
         elif base.count(".")==1:
             urls.extend(["https://investors."+base+"/news/default.aspx","https://ir."+base+"/news/default.aspx"])
     fallback=PUBLIC_IR_SITES.get(str(metadata.get("cik","")).lstrip("0"))
-    if fallback: urls.insert(0,fallback)
+    if fallback: urls[0:0]=[fallback,"https://"+urlsplit(fallback).hostname+"/overview/default.aspx"]
     class Links(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True);self.links=[];self.current=None
@@ -276,7 +276,17 @@ def issuer_events(entry,metadata):
             if tag=="a" and self.current is not None:
                 self.links.append((self.current[0]," ".join(self.current[1])));self.current=None
     reached=False; events=[]
-    for url in list(dict.fromkeys(urls))[:3]:
+    for host in list(dict.fromkeys(urlsplit(u).hostname for u in urls))[:2]:
+        try:
+            feed=official_feed("https://"+host+"/rss/pressrelease.aspx")
+            reached=True
+            for row in feed:
+                target=urlsplit(row["url"])
+                if target.scheme=="https" and target.hostname==host and not target.username and not target.password:
+                    events.extend(discover_events(entry,[row]))
+            if events:break
+        except Exception:continue
+    for url in list(dict.fromkeys(urls))[:3] if not events else []:
         host=urlsplit(url).hostname
         class SameHost(HTTPRedirectHandler):
             def redirect_request(self,req,fp,code,msg,headers,newurl):
