@@ -313,6 +313,52 @@ def issuer_events(entry,metadata):
                     if found:events.extend(found);break
             if events:break
         except Exception:continue
+    # Some issuer pages render their links with JavaScript. Search and sitemap
+    # are discovery only; fetch the actual issuer announcement before accepting.
+    if not events and urls:
+        from defusedxml import ElementTree as ET
+        from urllib.parse import parse_qs
+        from radar import OPENER
+        from html import unescape
+        for host in list(dict.fromkeys(urlsplit(u).hostname for u in urls))[:2]:
+            candidates=[]
+            try:
+                found=parse_feed(bing_feed('site:'+host+' "to report" results',"en-US"),{"id":"market_news","category":"finans"})
+                for row in found:
+                    u=row["url"]
+                    p=urlsplit(u)
+                    if p.hostname=="bing.com" or (p.hostname or "").endswith(".bing.com"):
+                        u=parse_qs(p.query).get("url",[""])[0]
+                    candidates.append(u)
+            except Exception:pass
+            try:
+                sitemap="https://"+host+"/sitemap.xml"
+                with OPENER.open(Request(sitemap,headers={"User-Agent":"PrivateMarketRadar/1.0"}),timeout=7) as response:
+                    body=response.read(2000001)
+                if len(body)<=2000000:
+                    tree=ET.fromstring(body)
+                    candidates.extend(x.text or "" for x in tree.iter() if x.tag.rsplit("}",1)[-1]=="loc")
+            except Exception:pass
+            checked=0
+            for u in dict.fromkeys(candidates):
+                p=urlsplit(u)
+                if p.scheme!="https" or p.hostname!=host or p.username or p.password or p.port not in (None,443):continue
+                slug=re.sub(r"[-_]+"," ",unquote(p.path))
+                if not EVENT_HEADLINE.search(slug) or not EVENT_KIND.search(slug) or not EVENT_DATE.search(slug):continue
+                if checked>=5:break
+                checked+=1
+                try:
+                    with OPENER.open(Request(u,headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"text/html"}),timeout=7) as response:
+                        body=response.read(2000001)
+                    if len(body)>2000000:continue
+                    html=body.decode("utf-8","replace")
+                    titles=re.findall(r"<(?:title|h1)\b[^>]*>(.*?)</(?:title|h1)>",html,re.I|re.S)
+                    for title in titles:
+                        title=" ".join(unescape(re.sub(r"<[^>]+>"," ",title)).split())
+                        result=discover_events(entry,[{"title":title,"url":p._replace(query="",fragment="").geturl()}])
+                        if result:events.extend(result);break
+                except Exception:continue
+            if events:break
     unique={(e["symbol"],e["date"],e["title"].casefold()):e for e in events}
     return list(unique.values()),("matched" if unique else "empty" if reached else "unavailable" if urls else "not_configured")
 
