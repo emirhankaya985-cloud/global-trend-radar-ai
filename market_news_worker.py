@@ -42,39 +42,57 @@ def sec_rows(entry,index,headers):
         rows.append(dict(title=title,url=url,published_at=published,first_seen=stamp(),source="market_news",category="finans",topic=topic(title),signal=None))
     return rows
 
+# Generic market aliases, not a personal watchlist.
+ALIASES={"BRENT":"BZ=F","GOLD":"GC=F","KOSPI":"^KS11","VSXY":"VSCO"}
+PUBLISHERS=("finance.yahoo.com","reuters.com","apnews.com","cnbc.com","marketwatch.com","investing.com","businesswire.com","globenewswire.com","prnewswire.com","bloomberg.com","ft.com","wsj.com","aa.com.tr","bloomberght.com")
+def trusted(url):
+    host=(urlsplit(url).hostname or "").lower()
+    return any(host==d or host.endswith("."+d) for d in PUBLISHERS)
+
+def relevant(title,entry):
+    name=entry["name"].casefold()
+    title=title.casefold()
+    words=re.findall(r"\w+",name)
+    distinctive=[w for w in words if len(w)>=4 and w not in {"south","korea","crude","spot","gram","energy","secret","networks","beverage"}]
+    symbol=entry["symbol"]
+    return (len(symbol)>=3 and bool(re.search(r"\b"+re.escape(symbol.casefold())+r"\b",title))) or name in title or any(re.search(r"\b"+re.escape(w)+r"\b",title) for w in distinctive)
+
 def scan(entry,index=None,headers=None):
     symbol=entry["symbol"]
-    rows=[]
-    try: rows.extend(sec_rows(entry,index or {},headers))
-    except Exception: pass
-    # Only explicitly configured official publisher RSS feeds are accepted.
+    rows=[]; status={}
+    source={"id":"market_news","category":"finans"}
+    if headers and index and entry.get("sec_symbol",ALIASES.get(symbol,symbol)).upper() in index:
+        try:
+            rows.extend(sec_rows(dict(entry,sec_symbol=entry.get("sec_symbol",ALIASES.get(symbol,symbol))),index,headers))
+            status["sec"]="ok"
+        except Exception: status["sec"]="error"
     for url in entry.get("official_feeds",[]):
         if urlsplit(url).scheme!="https": continue
         try:
-            source={"id":"market_news","category":"finans"}
-            rows.extend(parse_feed(read(url),source))
-        except Exception:
-            pass
-    return symbol,rows
-
-def notify_ntfy(db,message,key):
-    name=os.getenv("NTFY_TOPIC","")
-    token=os.getenv("NTFY_TOKEN","")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}",name) or not token:
-        return False
-    k=digest(key+"ntfy")
-    previous=db.q("SELECT status FROM radar_deliveries WHERE id=?",(k,)).fetchone()
-    if previous: return previous[0]=="sent"
-    db.q("INSERT INTO radar_deliveries VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",(k,"ntfy",stamp(),"pending",None))
-    db.c.commit()
-    status="unverified"; receipt=None
+            got=parse_feed(read(url),source)
+            rows.extend(x for x in got if relevant(x["title"],entry))
+            status["official"]="ok"
+        except Exception: status.setdefault("official","error")
+    ticker=entry.get("yahoo_symbol",ALIASES.get(symbol,symbol))
     try:
-        req=Request("https://ntfy.sh/"+name,data=message.encode()[:3500],headers={"Authorization":"Bearer "+token,"Content-Type":"text/plain; charset=utf-8"},method="POST")
-        with urlopen(req,timeout=12) as f: receipt=json.loads(f.read(65536)).get("id")
-        if receipt: status="sent"
-    except Exception: pass
-    db.q("UPDATE radar_deliveries SET status=?,receipt=? WHERE id=?",(status,receipt,k));db.c.commit()
-    return status=="sent"
+        url="https://feeds.finance.yahoo.com/rss/2.0/headline?"+urlencode({"s":ticker,"region":"US","lang":"en-US"})
+        body=read(url)
+        got=parse_feed(body,source)
+        matched=[x for x in got if relevant(x["title"],entry)]
+        # Do not persist opaque aggregator URLs or mismatched tickers.
+        rows.extend(x for x in matched if trusted(x["url"]) and (urlsplit(x["url"]).hostname or "").endswith("finance.yahoo.com"))
+        status["yahoo"]="matched" if matched else "empty_or_unrelated"
+    except Exception: status["yahoo"]="error"
+    # Google News is discovery only; its opaque redirect is not a publisher URL.
+    # Query both name and ticker, but never store or log unverified candidates.
+    try:
+        name=entry["name"]
+        query='"'+name.replace('"','')+'" when:1d'
+        url="https://news.google.com/rss/search?"+urlencode({"q":query,"hl":"en-US","gl":"US","ceid":"US:en"})
+        got=parse_feed(read(url),source)
+        status["discovery"]="matched" if any(relevant(x["title"],entry) for x in got) else "empty"
+    except Exception: status["discovery"]="error"
+    return symbol,rows,status
 
 def calendar(events):
     """Only explicitly verified dates from official sources; deterministic event IDs."""
@@ -116,11 +134,18 @@ def main():
         if db.q("SELECT pg_database_size(current_database())").fetchone()[0]>=700*1024*1024: raise RuntimeError("database budget limit")
         if db.q("SELECT COUNT(*) FROM radar_items").fetchone()[0]>=150000: raise RuntimeError("item budget limit")
         now=dt.datetime.now(UTC); cutoff=now-dt.timedelta(hours=24)
-        added=alerts=failures=0
+        added=failures=matched_symbols=0
+        coverage={}
+        discovered=0
         index,headers=sec_index()
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for symbol,rows in pool.map(lambda entry: scan(entry,index,headers),entries):
-                if not rows: failures+=1
+            for symbol,rows,status in pool.map(lambda entry: scan(entry,index,headers),entries):
+                for provider,result in status.items():
+                    key=provider+":"+result
+                    coverage[key]=coverage.get(key,0)+1
+                if not any(v in {"ok","matched","empty","empty_or_unrelated"} for v in status.values()): failures+=1
+                if rows: matched_symbols+=1
+                if status.get("discovery")=="matched": discovered+=1
                 for row in rows:
                     p=row["published_at"]
                     if not p or not cutoff<=dt.datetime.fromisoformat(p)<=now: continue
@@ -129,16 +154,14 @@ def main():
                     row.update(id=hashlib.md5(("market_news|"+u).encode()).hexdigest(),source="market_news",category="finans",topic=t,signal=None)
                     if db.add(row):
                         added+=1;db.c.commit()
-                        if IMPORTANT.search(row["title"]):
-                            if notify_ntfy(db,"Finans radarı | "+symbol+"\nResmî kaynak başlığı: "+row["title"]+"\nYayın: "+p+"\nOlası etkisi ayrıca incelenmeli.\n"+u,"market:"+row["id"]): alerts+=1
-        print(json.dumps({"configured":len(entries),"no_items_or_feed_error":failures,"inserted":added,"ntfy_confirmed":alerts}))
+        print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers)}))
         print(json.dumps({"calendar_created":calendar(config.get("verified_events",[]))}))
-        if failures==len(entries): raise RuntimeError("no usable feed results")
+        if failures: raise RuntimeError("one or more symbols have no reachable source")
     finally: db.close()
 
 if __name__=="__main__":
     try: main()
     except Exception as exc:
         print("Market radar failed:",type(exc).__name__)
-        if isinstance(exc,RuntimeError) and str(exc) in {"MARKET_WATCHLIST_JSON missing","DATABASE_URL missing","calendar credentials missing","no usable feed results","unexpected database identity"}: print(str(exc))
+        if isinstance(exc,RuntimeError) and str(exc) in {"MARKET_WATCHLIST_JSON missing","DATABASE_URL missing","calendar credentials missing","one or more symbols have no reachable source","unexpected database identity"}: print(str(exc))
         raise SystemExit(1)
