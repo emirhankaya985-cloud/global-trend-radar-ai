@@ -57,40 +57,104 @@ def relevant(title,entry):
     symbol=entry["symbol"]
     return (len(symbol)>=3 and bool(re.search(r"\b"+re.escape(symbol.casefold())+r"\b",title))) or name in title or any(re.search(r"\b"+re.escape(w)+r"\b",title) for w in distinctive)
 
-def verified_bing(entry,source):
+def bing_feed(query,market):
+    import time
+    from urllib.error import HTTPError,URLError
+    from radar import OPENER
+    from defusedxml import ElementTree as ET
+    url="https://www.bing.com/news/search?"+urlencode({"q":query,"format":"rss","setmkt":market,"setlang":market.split("-")[0]})
+    headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"application/rss+xml, application/xml, text/xml","Accept-Language":market}
+    for attempt in range(2):
+        try:
+            with OPENER.open(Request(url,headers=headers),timeout=10) as response:
+                body=response.read(2000001)
+            if len(body)>2000000: raise ValueError("oversize")
+            root=ET.fromstring(body)
+            if root.tag.rsplit("}",1)[-1].lower()!="rss" or root.find("channel") is None:
+                raise ValueError("not RSS")
+            return body
+        except HTTPError as exc:
+            if exc.code not in (500,502,503,504) or attempt: raise
+        except (TimeoutError,URLError):
+            if attempt: raise
+        time.sleep(1)
+    raise RuntimeError("unreachable")
+
+def bing_publisher_url(url):
     from urllib.parse import parse_qs
+    host=(urlsplit(url).hostname or "").lower()
+    if host=="bing.com" or host.endswith(".bing.com"):
+        url=parse_qs(urlsplit(url).query).get("url",[""])[0]
+    url=canonical(url)
+    if not url or urlsplit(url).scheme!="https" or not trusted(url): return None
+    return url
+
+def verified_bing(entry,source):
     from html.parser import HTMLParser
+    from urllib.error import HTTPError
     from radar import OPENER,dateval
     class Metadata(HTMLParser):
         def __init__(self):
-            super().__init__();self.meta={}
+            super().__init__();self.meta={};self.ld=[];self.capture=False
         def handle_starttag(self,tag,attrs):
+            a=dict(attrs)
             if tag=="meta":
-                a=dict(attrs);k=a.get("property") or a.get("name")
+                k=a.get("property") or a.get("name") or a.get("itemprop")
                 if k and a.get("content"): self.meta[k.lower()]=a["content"]
-    query='"'+entry["name"].replace('"','')+'"'
-    if entry["symbol"] not in query and len(entry["symbol"])>=3:
-        query+=" OR "+entry["symbol"]
-    feed="https://www.bing.com/news/search?"+urlencode({"q":query,"format":"rss"})
-    found=parse_feed(read(feed),source)
-    rows=[]
-    for x in found[:10]:
-        u=x["url"]; host=urlsplit(u).hostname or ""
-        if host=="www.bing.com" or host=="bing.com":
-            u=canonical(parse_qs(urlsplit(u).query).get("url",[""])[0])
-        if not u or urlsplit(u).scheme!="https" or not trusted(u) or not relevant(x["title"],entry): continue
+            elif tag=="script" and a.get("type")=="application/ld+json":
+                self.capture=True;self.ld.append("")
+        def handle_data(self,data):
+            if self.capture: self.ld[-1]+=data
+        def handle_endtag(self,tag):
+            if tag=="script": self.capture=False
+    def objects(obj):
+        if isinstance(obj,list):
+            for x in obj: yield from objects(x)
+        elif isinstance(obj,dict):
+            yield obj
+            if "@graph" in obj: yield from objects(obj["@graph"])
+    name=entry["name"].replace('"','')
+    market="tr-TR" if any(x in name.casefold() for x in ("altın","türkiye","turkish lira")) else "en-US"
+    query='"'+name+'"'
+    symbol=ALIASES.get(entry["symbol"],entry["symbol"])
+    if re.fullmatch(r"[A-Z]{3,6}",symbol) and symbol.casefold() not in name.casefold():
+        query+=" OR ("+symbol+" stock)"
+    try:
+        found=parse_feed(bing_feed(query,market),source)
+    except HTTPError as exc:
+        return [],"http_"+str(exc.code)
+    except Exception as exc:
+        return [],"feed_"+type(exc).__name__
+    if not found: return [],"rss_empty"
+    now=dt.datetime.now(UTC); cutoff=now-dt.timedelta(hours=24)
+    candidates=0;rows=[];seen=set()
+    for x in found[:20]:
+        u=bing_publisher_url(x["url"])
+        if not u or u in seen or not relevant(x["title"],entry): continue
+        p=x["published_at"]
+        if p and not cutoff<=dt.datetime.fromisoformat(p)<=now: continue
+        seen.add(u);candidates+=1
         try:
-            # No redirects, no article body retained, only publisher metadata.
-            with OPENER.open(Request(u,headers={"User-Agent":"PrivateMarketRadar/1.0"}),timeout=7) as response:
+            with OPENER.open(Request(u,headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"text/html"}),timeout=7) as response:
                 parser=Metadata();parser.feed(response.read(600000).decode("utf-8","replace"))
             meta=parser.meta
             p=dateval(meta.get("article:published_time") or meta.get("datepublished") or meta.get("pubdate"))
             title=meta.get("og:title")
-            if not p or not title or not relevant(title,entry): continue
+            for block in parser.ld:
+                try: data=json.loads(block)
+                except ValueError: continue
+                for item in objects(data):
+                    kind=item.get("@type",[])
+                    if isinstance(kind,str): kind=[kind]
+                    if not any(k in ("NewsArticle","Article","ReportageNewsArticle","BlogPosting") for k in kind): continue
+                    p=p or dateval(item.get("datePublished"))
+                    title=title or item.get("headline")
+            if not p or not isinstance(title,str) or not relevant(title,entry): continue
+            if not cutoff<=dt.datetime.fromisoformat(p)<=now: continue
             rows.append(dict(x,title=title,url=u,published_at=p,topic=topic(title)))
         except Exception: continue
-        if len(rows)>=3: break
-    return rows
+        if len(rows)>=3 or candidates>=5: break
+    return rows,("verified" if rows else "rss_ok_no_verified_article")
 
 def scan(entry,index=None,headers=None):
     symbol=entry["symbol"]
@@ -129,9 +193,9 @@ def scan(entry,index=None,headers=None):
     except Exception: status["discovery"]="error"
     if not rows:
         try:
-            fallback=verified_bing(entry,source)
+            fallback,bing_status=verified_bing(entry,source)
             rows.extend(fallback)
-            status["bing_verified"]="matched" if fallback else "empty"
+            status["bing_verified"]=bing_status
         except Exception: status["bing_verified"]="error"
     return symbol,rows,status
 
