@@ -200,7 +200,47 @@ def discover_events(entry,official_rows):
         out.append({"symbol":entry["symbol"],"date":d.isoformat(),"title":title,"url":row["url"],"verified":True})
     return out
 
-def scan(entry,index=None,headers=None):
+# Fallbacks for obsolete feed URLs; public source registry, not a watchlist.
+FEED_REPLACEMENTS={
+    "https://images.apple.com/pr/feeds/pr.rss":["https://www.apple.com/newsroom/rss-feed.rss"],
+    "https://www.eia.gov/rss/todayinenergy.xml":["https://www.eia.gov/rss/whatsnew.xml"]
+}
+def official_feed(url):
+    from urllib.request import build_opener,HTTPRedirectHandler
+    from urllib.parse import urljoin
+    origin=urlsplit(url)
+    class SafeRedirect(HTTPRedirectHandler):
+        max_redirections=3
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            dest=urlsplit(urljoin(req.full_url,newurl))
+            # Only the same publisher domain, HTTPS and standard port.
+            a=(origin.hostname or "").removeprefix("www.")
+            b=(dest.hostname or "").removeprefix("www.")
+            if dest.scheme!="https" or a!=b or dest.username or dest.password or dest.port not in (None,443): return None
+            return super().redirect_request(req,fp,code,msg,headers,newurl)
+    opener=build_opener(SafeRedirect())
+    with opener.open(Request(url,headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"application/rss+xml,application/atom+xml,application/xml,text/xml"}),timeout=10) as response:
+        body=response.read(2000001)
+    if len(body)>2000000: raise ValueError("oversize")
+    return parse_feed(body,{"id":"market_news","category":"finans"})
+
+def direct_feeds():
+    urls=("https://www.cnbc.com/id/100003114/device/rss/rss.html",
+          "https://www.cnbc.com/id/10001147/device/rss/rss.html",
+          "https://feeds.bloomberg.com/markets/news.rss",
+          "https://www.ft.com/rss/home",
+          "https://www.aa.com.tr/tr/rss/default?cat=ekonomi")
+    rows=[];ok=0
+    source={"id":"market_news","category":"finans"}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        def load(url):
+            try: return parse_feed(read(url),source)
+            except Exception: return None
+        for got in pool.map(load,urls):
+            if got is not None: ok+=1;rows.extend(x for x in got if trusted(x["url"]))
+    return rows,ok
+
+def scan(entry,index=None,headers=None,shared_rows=()):
     symbol=entry["symbol"]
     rows=[]; status={}; events=[]
     source={"id":"market_news","category":"finans"}
@@ -211,19 +251,19 @@ def scan(entry,index=None,headers=None):
         except Exception: status["sec"]="error"
     for url in entry.get("official_feeds",[]):
         if urlsplit(url).scheme!="https": continue
-        try:
-            got=None
-            for attempt in range(2):
-                try:
-                    got=parse_feed(read(url),source)
-                    break
-                except Exception:
-                    if attempt: raise
-            official=[x for x in got if relevant(x["title"],entry)]
-            rows.extend(official)
-            events.extend(discover_events(entry,official))
-            status["official"]="ok"
-        except Exception: status.setdefault("official","error")
+        for candidate in [url]+FEED_REPLACEMENTS.get(url,[]):
+            try:
+                got=official_feed(candidate)
+                official=[x for x in got if relevant(x["title"],entry)]
+                rows.extend(official)
+                events.extend(discover_events(entry,official))
+                status["official"]="ok"
+                break
+            except Exception as exc:
+                status["official"]="error"
+    direct=[x for x in shared_rows if relevant(x["title"],entry)]
+    rows.extend(direct)
+    if direct: status["direct_publisher"]="matched"
     ticker=entry.get("yahoo_symbol",ALIASES.get(symbol,symbol))
     try:
         url="https://feeds.finance.yahoo.com/rss/2.0/headline?"+urlencode({"s":ticker,"region":"US","lang":"en-US"})
@@ -297,13 +337,14 @@ def main():
         discovered=0
         events=list(config.get("verified_events",[]))
         index,headers=sec_index()
+        shared_rows,shared_feeds_ok=direct_feeds()
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for symbol,rows,status,found_events in pool.map(lambda entry: scan(entry,index,headers),entries):
+            for symbol,rows,status,found_events in pool.map(lambda entry: scan(entry,index,headers,shared_rows),entries):
                 events.extend(found_events)
                 for provider,result in status.items():
                     key=provider+":"+result
                     coverage[key]=coverage.get(key,0)+1
-                if not any(v in {"ok","matched","empty","empty_or_unrelated"} for v in status.values()): failures+=1
+                if not any(v in {"ok","matched","empty","empty_or_unrelated","verified","rss_ok_no_verified_article","rss_empty"} for v in status.values()): failures+=1
                 if rows: matched_symbols+=1
                 if status.get("discovery")=="matched": discovered+=1
                 for row in rows:
@@ -314,7 +355,7 @@ def main():
                     row.update(id=hashlib.md5(("market_news|"+u).encode()).hexdigest(),source="market_news",category="finans",topic=t,signal=None)
                     if db.add(row):
                         added+=1;db.c.commit()
-        print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers)}))
+        print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers),"shared_publisher_feeds_ok":shared_feeds_ok}))
         print(json.dumps({"calendar":calendar(events)}))
         if failures: raise RuntimeError("one or more symbols have no reachable source")
     finally: db.close()
