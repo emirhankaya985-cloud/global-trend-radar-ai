@@ -319,11 +319,21 @@ def calendar(events):
             request=Request(endpoint,data=json.dumps(body,ensure_ascii=True).encode(),headers={"Content-Type":"application/json","Accept":"application/json"},method="POST")
             with opener.open(request,timeout=25) as response:
                 result=json.loads(response.read(65536))
-            if not isinstance(result,dict) or result.get("ok") is not True:
-                raise ValueError("unacknowledged")
+            if not isinstance(result,dict):
+                raise RuntimeError("calendar_invalid_response")
+            if result.get("ok") is not True:
+                error=result.get("error")
+                allowed={"unauthorized","invalid_request","invalid_events","busy","processing_failed"}
+                raise RuntimeError("calendar_"+error if isinstance(error,str) and error in allowed else "calendar_unacknowledged")
             return result
+        except RuntimeError:
+            raise
+        except __import__("urllib.error",fromlist=["HTTPError"]).HTTPError as exc:
+            raise RuntimeError("calendar_http_"+str(exc.code)) from None
+        except (ValueError,UnicodeError):
+            raise RuntimeError("calendar_non_json_response") from None
         except Exception:
-            raise RuntimeError("calendar webapp request failed") from None
+            raise RuntimeError("calendar_webapp_network_error") from None
     health=call("health")
     if health.get("status")!="ready": raise RuntimeError("calendar webapp not ready")
     unique={}
@@ -395,4 +405,5 @@ if __name__=="__main__":
     except Exception as exc:
         print("Market radar failed:",type(exc).__name__)
         if isinstance(exc,RuntimeError) and str(exc) in {"MARKET_WATCHLIST_JSON missing","DATABASE_URL missing","calendar credentials missing","one or more symbols have no reachable source","unexpected database identity"}: print(str(exc))
+        if isinstance(exc,RuntimeError) and (re.fullmatch(r"calendar_(?:http_\d{3}|unauthorized|invalid_request|invalid_events|busy|processing_failed|unacknowledged|invalid_response|non_json_response|webapp_network_error)",str(exc)) or str(exc) in {"invalid calendar webapp URL","invalid calendar token format","calendar webapp not ready","calendar webapp response invalid"}): print(str(exc))
         raise SystemExit(1)
