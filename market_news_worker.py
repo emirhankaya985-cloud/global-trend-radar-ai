@@ -250,6 +250,12 @@ def issuer_events(entry,metadata):
     from urllib.parse import urljoin,unquote
     from urllib.request import build_opener,HTTPRedirectHandler
     urls=[]
+    configured=entry.get("investor_urls",[])
+    for u in configured if isinstance(configured,list) else []:
+        if not isinstance(u,str):continue
+        p=urlsplit(u)
+        if p.scheme=="https" and p.hostname and not p.username and not p.password and p.port in (None,443) and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",p.hostname):
+            urls.append(u)
     for key in ("investorWebsite","website"):
         u=metadata.get(key)
         if not isinstance(u,str) or not u.strip(): continue
@@ -263,7 +269,7 @@ def issuer_events(entry,metadata):
         elif base.count(".")==1:
             urls.extend(["https://investors."+base+"/news/default.aspx","https://ir."+base+"/news/default.aspx"])
     fallback=PUBLIC_IR_SITES.get(str(metadata.get("cik","")).lstrip("0"))
-    if fallback: urls[0:0]=[fallback,"https://"+urlsplit(fallback).hostname+"/overview/default.aspx"]
+    if fallback and not urls: urls[0:0]=[fallback,"https://"+urlsplit(fallback).hostname+"/overview/default.aspx"]
     class Links(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True);self.links=[];self.current=None
@@ -301,7 +307,7 @@ def issuer_events(entry,metadata):
             for href,label in parser.links:
                 target=urlsplit(urljoin(url,href))
                 if target.scheme!="https" or target.hostname!=host or target.username or target.password or target.port not in (None,443):continue
-                if not re.search(r"/(?:news|press-release|press-releases|news-releases)/",target.path,re.I):continue
+                if not re.search(r"/(?:news|newsroom|news-events|press-release|press-releases|news-releases|events|events-and-presentations|updates|investor)/",target.path,re.I):continue
                 slug=unquote(target.path).rstrip("/").split("/")[-1]
                 if slug.lower()=="default.aspx":slug=unquote(target.path).rstrip("/").split("/")[-2]
                 slug=re.sub(r"[-_]+"," ",slug)
@@ -367,17 +373,21 @@ def scan(entry,index=None,headers=None,shared_rows=()):
     symbol=entry["symbol"]
     rows=[]; status={}; events=[]
     source={"id":"market_news","category":"finans"}
+    metadata={}
     if headers and index and entry.get("sec_symbol",ALIASES.get(symbol,symbol)).upper() in index:
         try:
             sec_items,metadata=sec_rows(dict(entry,sec_symbol=entry.get("sec_symbol",ALIASES.get(symbol,symbol))),index,headers)
             rows.extend(sec_items)
             status["sec"]="ok"
-            try:
-                ir_events,ir_status=issuer_events(entry,metadata)
-                events.extend(ir_events)
-                status["issuer_calendar"]=ir_status
-            except Exception:status["issuer_calendar"]="error"
         except Exception: status["sec"]="error"
+    if entry.get("investor_urls") or metadata:
+        try:
+            ir_events,ir_status=issuer_events(entry,metadata)
+            events.extend(ir_events)
+            status["issuer_calendar"]=ir_status
+        except Exception:status["issuer_calendar"]="error"
+    else:
+        status["issuer_calendar"]="not_applicable" if symbol in {"BRENT","GOLD","XAUTRYG","KOSPI"} else "not_configured"
     for url in entry.get("official_feeds",[]):
         if urlsplit(url).scheme!="https": continue
         for candidate in [url]+FEED_REPLACEMENTS.get(url,[]):
@@ -556,6 +566,11 @@ def main():
     config=json.loads(raw)
     entries=config["watchlist"]
     if not entries or len(entries)>500: raise ValueError("invalid watchlist")
+    source_map=json.loads(os.getenv("MARKET_IR_SOURCES_JSON") or "{}")
+    if not isinstance(source_map,dict):raise ValueError("invalid IR source map")
+    entries=[dict(e,investor_urls=source_map.get(e["symbol"],e.get("investor_urls",[]))) for e in entries]
+    company_entries=[e for e in entries if e["symbol"] not in {"BRENT","GOLD","XAUTRYG","KOSPI"}]
+    print(json.dumps({"issuer_registry":{"companies":len(company_entries),"configured":sum(bool(e.get("investor_urls")) for e in company_entries)}}))
     db=Store(os.environ["DATABASE_URL"])
     try:
         if tuple(db.q("SELECT current_user,current_database()").fetchone())!=("radar_app","trend_radar"): raise RuntimeError("unexpected database identity")
@@ -568,7 +583,7 @@ def main():
         events=list(config.get("verified_events",[]))
         index,headers=sec_index()
         shared_rows,shared_feeds_ok=direct_feeds()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             for symbol,rows,status,found_events in pool.map(lambda entry: scan(entry,index,headers,shared_rows),entries):
                 events.extend(found_events)
                 for provider,result in status.items():
