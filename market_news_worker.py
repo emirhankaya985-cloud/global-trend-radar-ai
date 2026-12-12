@@ -179,7 +179,7 @@ def verified_bing(entry,source):
     return rows,("verified" if rows else "rss_ok_no_verified_article")
 
 EVENT_HEADLINE=re.compile(r"\b(to report|to announce|to release|will report|will announce|will release|to hold|to host|will hold|will host|schedules?|sets date for)\b",re.I)
-EVENT_KIND=re.compile(r"\b(earnings|financial results|quarterly results|annual meeting|investor day|capital markets day|monthly sales|monthly revenue)\b",re.I)
+EVENT_KIND=re.compile(r"\b(earnings|financial results|quarter(?:ly)? results|annual meeting|investor day|capital markets day|monthly sales|monthly revenue)\b",re.I)
 EVENT_DATE=re.compile(r"\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2})(?:,?\s+(\d{4}))\b",re.I)
 
 def discover_events(entry,official_rows):
@@ -262,7 +262,7 @@ def issuer_events(entry,metadata):
             urls.extend([u, "https://"+p.hostname+"/news/default.aspx"])
         elif base.count(".")==1:
             urls.extend(["https://investors."+base+"/news/default.aspx","https://ir."+base+"/news/default.aspx"])
-    fallback=PUBLIC_IR_SITES.get(str(metadata.get("cik","")))
+    fallback=PUBLIC_IR_SITES.get(str(metadata.get("cik","")).lstrip("0"))
     if fallback: urls.insert(0,fallback)
     class Links(HTMLParser):
         def __init__(self):
