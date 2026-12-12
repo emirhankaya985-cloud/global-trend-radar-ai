@@ -19,12 +19,8 @@ jobs:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       MARKET_WATCHLIST_JSON: ${{ secrets.MARKET_WATCHLIST_JSON }}
-      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
-      MARKET_CALENDAR_ID: ${{ secrets.MARKET_CALENDAR_ID }}
-      GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.GOOGLE_CALENDAR_CLIENT_ID }}
-      GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.GOOGLE_CALENDAR_CLIENT_SECRET }}
-      GOOGLE_CALENDAR_REFRESH_TOKEN: ${{ secrets.GOOGLE_CALENDAR_REFRESH_TOKEN }}
+      MARKET_CALENDAR_WEBAPP_URL: ${{ secrets.MARKET_CALENDAR_WEBAPP_URL }}
+      MARKET_CALENDAR_TOKEN: ${{ secrets.MARKET_CALENDAR_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
