@@ -334,7 +334,16 @@ def calendar(events):
             raise RuntimeError("calendar_non_json_response") from None
         except Exception:
             raise RuntimeError("calendar_webapp_network_error") from None
-    health=call("health")
+    def retry_call(action,items=None):
+        import time
+        for attempt in range(3):
+            try:
+                return call(action,items)
+            except RuntimeError as exc:
+                if attempt==2 or str(exc) not in {"calendar_webapp_network_error","calendar_busy","calendar_http_429","calendar_http_500","calendar_http_502","calendar_http_503","calendar_http_504"}:
+                    raise
+                time.sleep(2**attempt)
+    health=retry_call("health")
     if health.get("status")!="ready": raise RuntimeError("calendar webapp not ready")
     unique={}
     for e in events:
@@ -349,9 +358,9 @@ def calendar(events):
         except (ValueError,KeyError,TypeError): continue
     items=list(unique.values())
     totals={"status":"ready","verified_candidates":len(items),"created":0,"skipped":0,"rejected":0}
-    for start in range(0,len(items),20):
-        batch=items[start:start+20]
-        reply=call("events",batch)
+    for start in range(0,len(items),3):
+        batch=items[start:start+3]
+        reply=retry_call("events",batch)
         counts=[reply.get(k) for k in ("created","skipped","rejected")]
         if any(type(n) is not int or n<0 for n in counts) or sum(counts)!=len(batch):
             raise RuntimeError("calendar webapp response invalid")
