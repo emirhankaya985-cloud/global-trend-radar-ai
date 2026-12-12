@@ -60,13 +60,23 @@ def relevant(title,entry):
 def bing_feed(query,market):
     import time
     from urllib.error import HTTPError,URLError
-    from radar import OPENER
+    from urllib.parse import urljoin
+    from urllib.request import build_opener,HTTPRedirectHandler
     from defusedxml import ElementTree as ET
+    class BingRedirect(HTTPRedirectHandler):
+        max_redirections=3
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            dest=urlsplit(urljoin(req.full_url,newurl))
+            # Follow normal HTTPS RSS endpoint redirects only; never consent or login pages.
+            if dest.scheme!="https" or dest.hostname not in {"bing.com","www.bing.com"} or dest.path.rstrip("/")!="/news/search" or dest.username or dest.password or dest.port not in (None,443):
+                return None
+            return super().redirect_request(req,fp,code,msg,headers,newurl)
+    opener=build_opener(BingRedirect())
     url="https://www.bing.com/news/search?"+urlencode({"q":query,"format":"rss","setmkt":market,"setlang":market.split("-")[0]})
     headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"application/rss+xml, application/xml, text/xml","Accept-Language":market}
     for attempt in range(2):
         try:
-            with OPENER.open(Request(url,headers=headers),timeout=10) as response:
+            with opener.open(Request(url,headers=headers),timeout=10) as response:
                 body=response.read(2000001)
             if len(body)>2000000: raise ValueError("oversize")
             root=ET.fromstring(body)
@@ -121,6 +131,8 @@ def verified_bing(entry,source):
         query+=" OR ("+symbol+" stock)"
     try:
         found=parse_feed(bing_feed(query,market),source)
+        if not found and query!=name:
+            found=parse_feed(bing_feed(name,market),source)
     except HTTPError as exc:
         return [],"http_"+str(exc.code)
     except Exception as exc:
