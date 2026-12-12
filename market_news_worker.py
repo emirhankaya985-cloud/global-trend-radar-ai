@@ -57,6 +57,41 @@ def relevant(title,entry):
     symbol=entry["symbol"]
     return (len(symbol)>=3 and bool(re.search(r"\b"+re.escape(symbol.casefold())+r"\b",title))) or name in title or any(re.search(r"\b"+re.escape(w)+r"\b",title) for w in distinctive)
 
+def verified_bing(entry,source):
+    from urllib.parse import parse_qs
+    from html.parser import HTMLParser
+    from radar import OPENER,dateval
+    class Metadata(HTMLParser):
+        def __init__(self):
+            super().__init__();self.meta={}
+        def handle_starttag(self,tag,attrs):
+            if tag=="meta":
+                a=dict(attrs);k=a.get("property") or a.get("name")
+                if k and a.get("content"): self.meta[k.lower()]=a["content"]
+    query='"'+entry["name"].replace('"','')+'"'
+    if entry["symbol"] not in query and len(entry["symbol"])>=3:
+        query+=" OR "+entry["symbol"]
+    feed="https://www.bing.com/news/search?"+urlencode({"q":query,"format":"rss"})
+    found=parse_feed(read(feed),source)
+    rows=[]
+    for x in found[:10]:
+        u=x["url"]; host=urlsplit(u).hostname or ""
+        if host=="www.bing.com" or host=="bing.com":
+            u=canonical(parse_qs(urlsplit(u).query).get("url",[""])[0])
+        if not u or urlsplit(u).scheme!="https" or not trusted(u) or not relevant(x["title"],entry): continue
+        try:
+            # No redirects, no article body retained, only publisher metadata.
+            with OPENER.open(Request(u,headers={"User-Agent":"PrivateMarketRadar/1.0"}),timeout=7) as response:
+                parser=Metadata();parser.feed(response.read(600000).decode("utf-8","replace"))
+            meta=parser.meta
+            p=dateval(meta.get("article:published_time") or meta.get("datepublished") or meta.get("pubdate"))
+            title=meta.get("og:title")
+            if not p or not title or not relevant(title,entry): continue
+            rows.append(dict(x,title=title,url=u,published_at=p,topic=topic(title)))
+        except Exception: continue
+        if len(rows)>=3: break
+    return rows
+
 def scan(entry,index=None,headers=None):
     symbol=entry["symbol"]
     rows=[]; status={}
@@ -92,6 +127,12 @@ def scan(entry,index=None,headers=None):
         got=parse_feed(read(url),source)
         status["discovery"]="matched" if any(relevant(x["title"],entry) for x in got) else "empty"
     except Exception: status["discovery"]="error"
+    if not rows:
+        try:
+            fallback=verified_bing(entry,source)
+            rows.extend(fallback)
+            status["bing_verified"]="matched" if fallback else "empty"
+        except Exception: status["bing_verified"]="error"
     return symbol,rows,status
 
 def calendar(events):
