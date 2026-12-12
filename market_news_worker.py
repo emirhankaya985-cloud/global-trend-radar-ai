@@ -293,31 +293,61 @@ def scan(entry,index=None,headers=None,shared_rows=()):
     return symbol,rows,status,events
 
 def calendar(events):
-    """Only explicitly verified dates from official sources; deterministic event IDs."""
-    cid=os.getenv("MARKET_CALENDAR_ID")
-    client=os.getenv("GOOGLE_CALENDAR_CLIENT_ID")
-    secret=os.getenv("GOOGLE_CALENDAR_CLIENT_SECRET")
-    refresh=os.getenv("GOOGLE_CALENDAR_REFRESH_TOKEN")
-    if not all((cid,client,secret,refresh)): return {"status":"oauth_missing","verified_candidates":len(events),"created":0}
-    if not events: return {"status":"no_verified_event","verified_candidates":0,"created":0}
-    from urllib.parse import quote
-    from urllib.error import HTTPError
-    req=Request("https://oauth2.googleapis.com/token",data=urlencode({"client_id":client,"client_secret":secret,"refresh_token":refresh,"grant_type":"refresh_token"}).encode(),method="POST")
-    with urlopen(req,timeout=12) as f: access=json.loads(f.read(65536))["access_token"]
-    n=0
-    for e in events:
-        if not e.get("verified") or not canonical(e.get("url","")): continue
-        day=dt.date.fromisoformat(e["date"])
-        if day<dt.datetime.now(UTC).date(): continue
-        key=hashlib.sha256((e["symbol"]+"|"+e["title"]+"|"+str(day)).encode()).hexdigest()
-        body={"id":key,"summary":e["symbol"]+" – "+e["title"],"description":e["url"],"start":{"date":str(day)},"end":{"date":str(day+dt.timedelta(days=1))}}
-        req=Request("https://www.googleapis.com/calendar/v3/calendars/"+quote(cid,safe="")+"/events",data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+access,"Content-Type":"application/json"},method="POST")
+    """Authenticated Apps Script bridge; never log the URL, token or event payload."""
+    endpoint=os.getenv("MARKET_CALENDAR_WEBAPP_URL","").strip()
+    token=os.getenv("MARKET_CALENDAR_TOKEN","").strip()
+    if not endpoint or not token:
+        return {"status":"webapp_secrets_missing","verified_candidates":len(events),"created":0}
+    if not re.fullmatch(r"https://script\.google\.com/macros/s/[A-Za-z0-9_-]+/exec",endpoint):
+        raise RuntimeError("invalid calendar webapp URL")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}",token):
+        raise RuntimeError("invalid calendar token format")
+    from urllib.request import build_opener,HTTPRedirectHandler
+    from urllib.parse import urljoin
+    class ContentRedirect(HTTPRedirectHandler):
+        max_redirections=2
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            dest=urlsplit(urljoin(req.full_url,newurl))
+            if code not in (302,303) or dest.scheme!="https" or dest.hostname!="script.googleusercontent.com" or dest.username or dest.password or dest.port not in (None,443):
+                return None
+            return Request(dest.geturl(),headers={"Accept":"application/json"},method="GET")
+    opener=build_opener(ContentRedirect())
+    def call(action,items=None):
+        body={"token":token,"action":action}
+        if items is not None: body["events"]=items
         try:
-            with urlopen(req,timeout=12) as f: result=json.loads(f.read(65536))
-            if result.get("id")==key: n+=1
-        except HTTPError as ex:
-            if ex.code!=409: raise RuntimeError("calendar write failed") from None
-    return {"status":"ok","verified_candidates":len(events),"created":n}
+            request=Request(endpoint,data=json.dumps(body,ensure_ascii=True).encode(),headers={"Content-Type":"application/json","Accept":"application/json"},method="POST")
+            with opener.open(request,timeout=25) as response:
+                result=json.loads(response.read(65536))
+            if not isinstance(result,dict) or result.get("ok") is not True:
+                raise ValueError("unacknowledged")
+            return result
+        except Exception:
+            raise RuntimeError("calendar webapp request failed") from None
+    health=call("health")
+    if health.get("status")!="ready": raise RuntimeError("calendar webapp not ready")
+    unique={}
+    for e in events:
+        if e.get("verified") is not True: continue
+        try:
+            if dt.date.fromisoformat(e["date"])<dt.datetime.now(UTC).date(): continue
+            url=canonical(e["url"])
+            if not url or urlsplit(url).scheme!="https": continue
+            if not re.fullmatch(r"[A-Za-z0-9.^=_-]{1,20}",e["symbol"]): continue
+            if not isinstance(e["title"],str) or not 0<len(e["title"])<=250: continue
+            unique[(e["symbol"],e["date"],e["title"])]=dict(symbol=e["symbol"],date=e["date"],title=e["title"],url=url,verified=True)
+        except (ValueError,KeyError,TypeError): continue
+    items=list(unique.values())
+    totals={"status":"ready","verified_candidates":len(items),"created":0,"skipped":0,"rejected":0}
+    for start in range(0,len(items),20):
+        batch=items[start:start+20]
+        reply=call("events",batch)
+        counts=[reply.get(k) for k in ("created","skipped","rejected")]
+        if any(type(n) is not int or n<0 for n in counts) or sum(counts)!=len(batch):
+            raise RuntimeError("calendar webapp response invalid")
+        for k,n in zip(("created","skipped","rejected"),counts): totals[k]+=n
+    if totals["rejected"]: totals["status"]="partial"
+    return totals
 
 def main():
     raw=os.getenv("MARKET_WATCHLIST_JSON")
