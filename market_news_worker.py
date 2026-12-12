@@ -14,6 +14,16 @@ def read(url,headers=None):
 def sec_index():
     # EDGAR public API; a contact-bearing User-Agent must be configured by operator.
     agent=os.getenv("SEC_USER_AGENT","")
+    if not agent:
+        # A published repository-owner contact is usable; never guess a private email.
+        owner=os.getenv("GITHUB_REPOSITORY_OWNER","")
+        if re.fullmatch(r"[A-Za-z0-9-]+",owner):
+            try:
+                profile=json.loads(read("https://api.github.com/users/"+owner,{"User-Agent":"GlobalTrendRadar","Accept":"application/vnd.github+json"}))
+                email=profile.get("email")
+                if email and "@" in email and not email.endswith("users.noreply.github.com"):
+                    agent="Global Trend Radar "+email
+            except Exception: pass
     if not agent or "@" not in agent: return {},None
     headers={"User-Agent":agent,"Accept":"application/json"}
     try:
@@ -168,9 +178,31 @@ def verified_bing(entry,source):
         if len(rows)>=3 or candidates>=5: break
     return rows,("verified" if rows else "rss_ok_no_verified_article")
 
+EVENT_HEADLINE=re.compile(r"\b(to report|to announce|to release|will report|will announce|will release|to hold|to host|will hold|will host|schedules?|sets date for)\b",re.I)
+EVENT_KIND=re.compile(r"\b(earnings|financial results|quarterly results|annual meeting|investor day|capital markets day|monthly sales|monthly revenue)\b",re.I)
+EVENT_DATE=re.compile(r"\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2})(?:,?\s+(\d{4}))\b",re.I)
+
+def discover_events(entry,official_rows):
+    """Use only explicitly dated future events in the configured issuer's own feed."""
+    out=[]
+    now=dt.datetime.now(UTC).date()
+    for row in official_rows:
+        title=row["title"]
+        if not EVENT_HEADLINE.search(title) or not EVENT_KIND.search(title): continue
+        if not relevant(title,entry): continue
+        dates=EVENT_DATE.findall(title)
+        if len(dates)!=1: continue
+        month,day,year=dates[0]
+        try:
+            d=dt.datetime.strptime(month[:3].title()+" "+day+" "+year,"%b %d %Y").date()
+        except ValueError: continue
+        if not now<=d<=now+dt.timedelta(days=365): continue
+        out.append({"symbol":entry["symbol"],"date":d.isoformat(),"title":title,"url":row["url"],"verified":True})
+    return out
+
 def scan(entry,index=None,headers=None):
     symbol=entry["symbol"]
-    rows=[]; status={}
+    rows=[]; status={}; events=[]
     source={"id":"market_news","category":"finans"}
     if headers and index and entry.get("sec_symbol",ALIASES.get(symbol,symbol)).upper() in index:
         try:
@@ -180,8 +212,16 @@ def scan(entry,index=None,headers=None):
     for url in entry.get("official_feeds",[]):
         if urlsplit(url).scheme!="https": continue
         try:
-            got=parse_feed(read(url),source)
-            rows.extend(x for x in got if relevant(x["title"],entry))
+            got=None
+            for attempt in range(2):
+                try:
+                    got=parse_feed(read(url),source)
+                    break
+                except Exception:
+                    if attempt: raise
+            official=[x for x in got if relevant(x["title"],entry)]
+            rows.extend(official)
+            events.extend(discover_events(entry,official))
             status["official"]="ok"
         except Exception: status.setdefault("official","error")
     ticker=entry.get("yahoo_symbol",ALIASES.get(symbol,symbol))
@@ -203,22 +243,23 @@ def scan(entry,index=None,headers=None):
         got=parse_feed(read(url),source)
         status["discovery"]="matched" if any(relevant(x["title"],entry) for x in got) else "empty"
     except Exception: status["discovery"]="error"
-    if not rows:
+    cutoff=dt.datetime.now(UTC)-dt.timedelta(hours=24)
+    if not any(x["published_at"] and dt.datetime.fromisoformat(x["published_at"])>=cutoff for x in rows):
         try:
             fallback,bing_status=verified_bing(entry,source)
             rows.extend(fallback)
             status["bing_verified"]=bing_status
         except Exception: status["bing_verified"]="error"
-    return symbol,rows,status
+    return symbol,rows,status,events
 
 def calendar(events):
     """Only explicitly verified dates from official sources; deterministic event IDs."""
-    if not events: return 0
     cid=os.getenv("MARKET_CALENDAR_ID")
     client=os.getenv("GOOGLE_CALENDAR_CLIENT_ID")
     secret=os.getenv("GOOGLE_CALENDAR_CLIENT_SECRET")
     refresh=os.getenv("GOOGLE_CALENDAR_REFRESH_TOKEN")
-    if not all((cid,client,secret,refresh)): raise RuntimeError("calendar credentials missing")
+    if not all((cid,client,secret,refresh)): return {"status":"oauth_missing","verified_candidates":len(events),"created":0}
+    if not events: return {"status":"no_verified_event","verified_candidates":0,"created":0}
     from urllib.parse import quote
     from urllib.error import HTTPError
     req=Request("https://oauth2.googleapis.com/token",data=urlencode({"client_id":client,"client_secret":secret,"refresh_token":refresh,"grant_type":"refresh_token"}).encode(),method="POST")
@@ -236,7 +277,7 @@ def calendar(events):
             if result.get("id")==key: n+=1
         except HTTPError as ex:
             if ex.code!=409: raise RuntimeError("calendar write failed") from None
-    return n
+    return {"status":"ok","verified_candidates":len(events),"created":n}
 
 def main():
     raw=os.getenv("MARKET_WATCHLIST_JSON")
@@ -254,9 +295,11 @@ def main():
         added=failures=matched_symbols=0
         coverage={}
         discovered=0
+        events=list(config.get("verified_events",[]))
         index,headers=sec_index()
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for symbol,rows,status in pool.map(lambda entry: scan(entry,index,headers),entries):
+            for symbol,rows,status,found_events in pool.map(lambda entry: scan(entry,index,headers),entries):
+                events.extend(found_events)
                 for provider,result in status.items():
                     key=provider+":"+result
                     coverage[key]=coverage.get(key,0)+1
@@ -272,7 +315,7 @@ def main():
                     if db.add(row):
                         added+=1;db.c.commit()
         print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers)}))
-        print(json.dumps({"calendar_created":calendar(config.get("verified_events",[]))}))
+        print(json.dumps({"calendar":calendar(events)}))
         if failures: raise RuntimeError("one or more symbols have no reachable source")
     finally: db.close()
 
