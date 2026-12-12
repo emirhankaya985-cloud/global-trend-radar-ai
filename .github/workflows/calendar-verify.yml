@@ -1,0 +1,38 @@
+name: Calendar bridge verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/calendar-verify.yml']
+permissions:
+  contents: read
+concurrency:
+  group: calendar-bridge-verification
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      MARKET_CALENDAR_WEBAPP_URL: ${{ secrets.MARKET_CALENDAR_WEBAPP_URL }}
+      MARKET_CALENDAR_TOKEN: ${{ secrets.MARKET_CALENDAR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Verify real calendar insert and duplicate prevention
+        run: |
+          python - <<'PY'
+          import datetime as dt
+          import json
+          from radar import UTC
+          from market_news_worker import calendar
+          event = dict(symbol="TEST",title="985 Takvim bağlantı testi (finansal etkinlik değildir)",date=(dt.datetime.now(UTC).date()+dt.timedelta(days=1)).isoformat(),url="https://github.com/emirhankaya985-cloud/global-trend-radar-ai",verified=True)
+          first=calendar([event])
+          second=calendar([event])
+          print(json.dumps({"first":first,"duplicate":second}))
+          assert first["status"]=="ready" and first["created"]==1 and first["rejected"]==0, "first insert not confirmed"
+          assert second["status"]=="ready" and second["created"]==0 and second["skipped"]==1 and second["rejected"]==0, "duplicate prevention not confirmed"
+          PY
