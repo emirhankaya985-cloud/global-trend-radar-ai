@@ -457,6 +457,9 @@ def main():
         if tuple(db.q("SELECT current_user,current_database()").fetchone())!=("radar_app","trend_radar"): raise RuntimeError("unexpected database identity")
         if db.q("SELECT pg_database_size(current_database())").fetchone()[0]>=700*1024*1024: raise RuntimeError("database budget limit")
         if db.q("SELECT COUNT(*) FROM radar_items").fetchone()[0]>=150000: raise RuntimeError("item budget limit")
+        # Operator-verified official URLs stay in the private database, not the public repository.
+        approved={symbol:json.loads(urls) for symbol,urls in db.q("SELECT symbol,approved_urls FROM radar_issuer_audit WHERE approved_urls IS NOT NULL").fetchall()}
+        entries=[dict(e,investor_urls=list(dict.fromkeys(approved.get(e["symbol"],[])+e.get("investor_urls",[])))) for e in entries]
         now=dt.datetime.now(UTC); cutoff=now-dt.timedelta(hours=24)
         added=failures=matched_symbols=0
         coverage={}
@@ -477,7 +480,7 @@ def main():
                 for provider,result in status.items():
                     key=provider+":"+result
                     coverage[key]=coverage.get(key,0)+1
-                if not any(v in {"ok","matched","empty","empty_or_unrelated","empty_confirmed","empty_unverified","verified","rss_ok_no_verified_article","rss_empty"} for v in status.values()): failures+=1
+                if not any(v in {"ok","matched","empty","empty_or_unrelated","empty_confirmed","empty_unverified","past_only","tentative_only","verified","rss_ok_no_verified_article","rss_empty"} for v in status.values()): failures+=1
                 if rows: matched_symbols+=1
                 if status.get("discovery")=="matched": discovered+=1
                 for row in rows:
