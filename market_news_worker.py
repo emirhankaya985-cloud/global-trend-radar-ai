@@ -452,11 +452,21 @@ def main():
     entries=[dict(e,investor_urls=source_map.get(e["symbol"],e.get("investor_urls",[]))) for e in entries]
     company_entries=[e for e in entries if e["symbol"] not in {"BRENT","GOLD","XAUTRYG","KOSPI"}]
     print(json.dumps({"issuer_registry":{"companies":len(company_entries),"configured":sum(bool(e.get("investor_urls")) for e in company_entries)}}))
+    from hourly_guard import current_slot,claim,finish
+    raw_trigger=os.getenv("GITHUB_EVENT_NAME","local")
+    run_id=os.getenv("GITHUB_RUN_ID","local")
+    slot,trigger=current_slot(raw_trigger)
     db=Store(os.environ["DATABASE_URL"])
+    claimed=False
     try:
         if tuple(db.q("SELECT current_user,current_database()").fetchone())!=("radar_app","trend_radar"): raise RuntimeError("unexpected database identity")
         if db.q("SELECT pg_database_size(current_database())").fetchone()[0]>=700*1024*1024: raise RuntimeError("database budget limit")
         if db.q("SELECT COUNT(*) FROM radar_items").fetchone()[0]>=150000: raise RuntimeError("item budget limit")
+        if slot:
+            claimed=claim(db,slot,run_id,trigger,stamp(),os.getenv("RADAR_RECOVERY_INVOCATION",""))
+            if not claimed:
+                print(json.dumps({"hourly_slot":slot,"status":"duplicate_skipped"}));return
+            print(json.dumps({"hourly_slot":slot,"trigger":trigger,"status":"claimed"}))
         # Operator-verified official URLs stay in the private database, not the public repository.
         approved={symbol:json.loads(urls) for symbol,urls in db.q("SELECT symbol,approved_urls FROM radar_issuer_audit WHERE approved_urls IS NOT NULL").fetchall()}
         entries=[dict(e,investor_urls=list(dict.fromkeys(approved.get(e["symbol"],[])+e.get("investor_urls",[])))) for e in entries]
@@ -465,7 +475,6 @@ def main():
         coverage={}
         discovered=0
         events=list(config.get("verified_events",[]))
-        run_id=os.getenv('GITHUB_RUN_ID','local'); trigger=os.getenv('GITHUB_EVENT_NAME','local')
         company_symbols={e['symbol'] for e in company_entries}
         index,headers=sec_index()
         shared_rows,shared_feeds_ok=direct_feeds()
@@ -503,8 +512,14 @@ def main():
         macro,macro_status=macro_events()
         events.extend(macro)
         print(json.dumps({"macro_sources":macro_status,"macro_candidates":len(macro)}))
-        print(json.dumps({"calendar":calendar(events)}))
+        calendar_result=calendar(events)
+        print(json.dumps({"calendar":calendar_result}))
         if failures: raise RuntimeError("one or more symbols have no reachable source")
+        if slot and calendar_result.get("status")!="ready": raise RuntimeError("calendar not ready")
+        if claimed: finish(db,slot,run_id,"success",stamp())
+    except BaseException:
+        if claimed: finish(db,slot,run_id,"failed",stamp())
+        raise
     finally: db.close()
 
 if __name__=="__main__":

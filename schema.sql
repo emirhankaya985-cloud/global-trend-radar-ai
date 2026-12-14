@@ -7,3 +7,5 @@ CREATE TABLE IF NOT EXISTS radar_deliveries (id TEXT PRIMARY KEY, channel TEXT N
 
 CREATE TABLE IF NOT EXISTS radar_issuer_audit (symbol TEXT PRIMARY KEY, run_id TEXT NOT NULL, trigger TEXT NOT NULL, checked_at TEXT NOT NULL, status TEXT NOT NULL, candidates INTEGER NOT NULL, details TEXT NOT NULL, approved_urls TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS radar_calendar_events (event_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, event_date TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, run_id TEXT NOT NULL, trigger TEXT NOT NULL, calendar_existing_id TEXT, superseded_by TEXT);
+
+CREATE TABLE IF NOT EXISTS radar_hourly_runs (slot TEXT PRIMARY KEY, run_id TEXT NOT NULL, trigger TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, invocation_id TEXT NOT NULL DEFAULT '');
