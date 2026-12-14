@@ -245,133 +245,13 @@ def direct_feeds():
 # The registry is consulted only when an issuer is in the private configuration.
 PUBLIC_IR_SITES={"723125":"https://investors.micron.com/news/default.aspx"}
 def issuer_events(entry,metadata):
-    """Extract explicit future announcement dates from issuer-controlled news links."""
-    from html.parser import HTMLParser
-    from urllib.parse import urljoin,unquote
-    from urllib.request import build_opener,HTTPRedirectHandler
-    urls=[]
-    configured=entry.get("investor_urls",[])
-    for u in configured if isinstance(configured,list) else []:
-        if not isinstance(u,str):continue
-        p=urlsplit(u)
-        if p.scheme=="https" and p.hostname and not p.username and not p.password and p.port in (None,443) and re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",p.hostname):
-            urls.append(u)
-    for key in ("investorWebsite","website"):
-        u=metadata.get(key)
-        if not isinstance(u,str) or not u.strip(): continue
-        if "://" not in u: u="https://"+u
-        p=urlsplit(u)
-        if p.scheme!="https" or not p.hostname or p.username or p.password or p.port not in (None,443): continue
-        if not re.fullmatch(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",p.hostname): continue
-        base=p.hostname.removeprefix("www.")
-        if key=="investorWebsite":
-            urls.extend([u, "https://"+p.hostname+"/news/default.aspx"])
-        elif base.count(".")==1:
-            urls.extend(["https://investors."+base+"/news/default.aspx","https://ir."+base+"/news/default.aspx"])
-    fallback=PUBLIC_IR_SITES.get(str(metadata.get("cik","")).lstrip("0"))
-    if fallback and not urls: urls[0:0]=[fallback,"https://"+urlsplit(fallback).hostname+"/overview/default.aspx"]
-    class Links(HTMLParser):
-        def __init__(self):
-            super().__init__(convert_charrefs=True);self.links=[];self.current=None
-        def handle_starttag(self,tag,attrs):
-            if tag=="a":
-                self.current=[dict(attrs).get("href") or "",[]]
-        def handle_data(self,data):
-            if self.current is not None:self.current[1].append(data)
-        def handle_endtag(self,tag):
-            if tag=="a" and self.current is not None:
-                self.links.append((self.current[0]," ".join(self.current[1])));self.current=None
-    reached=False; events=[]
-    for host in list(dict.fromkeys(urlsplit(u).hostname for u in urls))[:2]:
-        try:
-            feed=official_feed("https://"+host+"/rss/pressrelease.aspx")
-            reached=True
-            for row in feed:
-                target=urlsplit(row["url"])
-                if target.scheme=="https" and target.hostname==host and not target.username and not target.password:
-                    events.extend(discover_events(entry,[row]))
-            if events:break
-        except Exception:continue
-    for url in list(dict.fromkeys(urls))[:3] if not events else []:
-        host=urlsplit(url).hostname
-        class SameHost(HTTPRedirectHandler):
-            def redirect_request(self,req,fp,code,msg,headers,newurl):
-                dest=urlsplit(urljoin(req.full_url,newurl))
-                if dest.scheme!="https" or dest.hostname!=host or dest.username or dest.password or dest.port not in (None,443):return None
-                return super().redirect_request(req,fp,code,msg,headers,newurl)
-        try:
-            with build_opener(SameHost()).open(Request(url,headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"text/html"}),timeout=7) as response:
-                body=response.read(2000001)
-            if len(body)>2000000:continue
-            parser=Links();parser.feed(body.decode("utf-8","replace"));reached=True
-            for href,label in parser.links:
-                target=urlsplit(urljoin(url,href))
-                if target.scheme!="https" or target.hostname!=host or target.username or target.password or target.port not in (None,443):continue
-                if not re.search(r"/(?:news|newsroom|news-events|press-release|press-releases|news-releases|events|events-and-presentations|updates|investor)/",target.path,re.I):continue
-                slug=unquote(target.path).rstrip("/").split("/")[-1]
-                if slug.lower()=="default.aspx":slug=unquote(target.path).rstrip("/").split("/")[-2]
-                slug=re.sub(r"[-_]+"," ",slug)
-                label=" ".join(label.split())
-                # Prefer the actual link text, otherwise the issuer's own dated announcement slug.
-                for title in (label,slug):
-                    if not title or not relevant(title,entry):continue
-                    found=discover_events(entry,[{"title":title,"url":target._replace(query="",fragment="").geturl()}])
-                    if found:events.extend(found);break
-            if events:break
-        except Exception:continue
-    # Some issuer pages render their links with JavaScript. Search and sitemap
-    # are discovery only; fetch the actual issuer announcement before accepting.
-    if not events and urls:
-        from defusedxml import ElementTree as ET
-        from urllib.parse import parse_qs
-        from radar import OPENER
-        from html import unescape
-        for host in list(dict.fromkeys(urlsplit(u).hostname for u in urls))[:2]:
-            candidates=[]
-            try:
-                found=parse_feed(bing_feed('site:'+host+' "to report" results',"en-US"),{"id":"market_news","category":"finans"})
-                for row in found:
-                    u=row["url"]
-                    p=urlsplit(u)
-                    if p.hostname=="bing.com" or (p.hostname or "").endswith(".bing.com"):
-                        u=parse_qs(p.query).get("url",[""])[0]
-                    candidates.append(u)
-            except Exception:pass
-            try:
-                sitemap="https://"+host+"/sitemap.xml"
-                with OPENER.open(Request(sitemap,headers={"User-Agent":"PrivateMarketRadar/1.0"}),timeout=7) as response:
-                    body=response.read(2000001)
-                if len(body)<=2000000:
-                    tree=ET.fromstring(body)
-                    candidates.extend(x.text or "" for x in tree.iter() if x.tag.rsplit("}",1)[-1]=="loc")
-            except Exception:pass
-            checked=0
-            for u in dict.fromkeys(candidates):
-                p=urlsplit(u)
-                if p.scheme!="https" or p.hostname!=host or p.username or p.password or p.port not in (None,443):continue
-                slug=re.sub(r"[-_]+"," ",unquote(p.path))
-                if not EVENT_HEADLINE.search(slug) or not EVENT_KIND.search(slug) or not EVENT_DATE.search(slug):continue
-                if checked>=5:break
-                checked+=1
-                try:
-                    with OPENER.open(Request(u,headers={"User-Agent":"PrivateMarketRadar/1.0","Accept":"text/html"}),timeout=7) as response:
-                        body=response.read(2000001)
-                    if len(body)>2000000:continue
-                    html=body.decode("utf-8","replace")
-                    titles=re.findall(r"<(?:title|h1)\b[^>]*>(.*?)</(?:title|h1)>",html,re.I|re.S)
-                    for title in titles:
-                        title=" ".join(unescape(re.sub(r"<[^>]+>"," ",title)).split())
-                        result=discover_events(entry,[{"title":title,"url":p._replace(query="",fragment="").geturl()}])
-                        if result:events.extend(result);break
-                except Exception:continue
-            if events:break
-    unique={(e["symbol"],e["date"],e["title"].casefold()):e for e in events}
-    return list(unique.values()),("matched" if unique else "empty" if reached else "unavailable" if urls else "not_configured")
+    from issuer_calendar import scan_issuer
+    return scan_issuer(entry,metadata,discover_events,parse_feed)
 
 
 def scan(entry,index=None,headers=None,shared_rows=()):
     symbol=entry["symbol"]
-    rows=[]; status={}; events=[]
+    rows=[]; status={}; events=[]; ir_attempts=[]
     source={"id":"market_news","category":"finans"}
     metadata={}
     if headers and index and entry.get("sec_symbol",ALIASES.get(symbol,symbol)).upper() in index:
@@ -382,10 +262,11 @@ def scan(entry,index=None,headers=None,shared_rows=()):
         except Exception: status["sec"]="error"
     if entry.get("investor_urls") or metadata:
         try:
-            ir_events,ir_status=issuer_events(entry,metadata)
+            ir_events,ir_status,ir_attempts=issuer_events(entry,metadata)
             events.extend(ir_events)
             status["issuer_calendar"]=ir_status
-        except Exception:status["issuer_calendar"]="error"
+        except Exception as exc:
+            status["issuer_calendar"]="error"; ir_attempts=[{"result":type(exc).__name__}]
     else:
         status["issuer_calendar"]="not_applicable" if symbol in {"BRENT","GOLD","XAUTRYG","KOSPI"} else "not_configured"
     for url in entry.get("official_feeds",[]):
@@ -395,7 +276,7 @@ def scan(entry,index=None,headers=None,shared_rows=()):
                 got=official_feed(candidate)
                 official=[x for x in got if relevant(x["title"],entry)]
                 rows.extend(official)
-                events.extend(discover_events(entry,official))
+                if status.get("issuer_calendar")!="blocked": events.extend(discover_events(entry,official))
                 status["official"]="ok"
                 break
             except Exception as exc:
@@ -429,7 +310,7 @@ def scan(entry,index=None,headers=None,shared_rows=()):
             rows.extend(fallback)
             status["bing_verified"]=bing_status
         except Exception: status["bing_verified"]="error"
-    return symbol,rows,status,events
+    return symbol,rows,status,events,ir_attempts
 
 def calendar(events):
     """Authenticated Apps Script bridge; never log the URL, token or event payload."""
@@ -581,15 +462,22 @@ def main():
         coverage={}
         discovered=0
         events=list(config.get("verified_events",[]))
+        run_id=os.getenv('GITHUB_RUN_ID','local'); trigger=os.getenv('GITHUB_EVENT_NAME','local')
+        company_symbols={e['symbol'] for e in company_entries}
         index,headers=sec_index()
         shared_rows,shared_feeds_ok=direct_feeds()
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            for symbol,rows,status,found_events in pool.map(lambda entry: scan(entry,index,headers,shared_rows),entries):
+            for symbol,rows,status,found_events,ir_attempts in pool.map(lambda entry: scan(entry,index,headers,shared_rows),entries):
                 events.extend(found_events)
+                if symbol in company_symbols:
+                    db.q("""INSERT INTO radar_issuer_audit(symbol,run_id,trigger,checked_at,status,candidates,details)
+                            VALUES (?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET run_id=excluded.run_id,trigger=excluded.trigger,checked_at=excluded.checked_at,status=excluded.status,candidates=excluded.candidates,details=excluded.details""",
+                         (symbol,run_id,trigger,now.isoformat(),status.get("issuer_calendar","error"),len(found_events),json.dumps(ir_attempts,ensure_ascii=True)))
+                    db.c.commit()
                 for provider,result in status.items():
                     key=provider+":"+result
                     coverage[key]=coverage.get(key,0)+1
-                if not any(v in {"ok","matched","empty","empty_or_unrelated","verified","rss_ok_no_verified_article","rss_empty"} for v in status.values()): failures+=1
+                if not any(v in {"ok","matched","empty","empty_or_unrelated","empty_confirmed","empty_unverified","verified","rss_ok_no_verified_article","rss_empty"} for v in status.values()): failures+=1
                 if rows: matched_symbols+=1
                 if status.get("discovery")=="matched": discovered+=1
                 for row in rows:
@@ -602,6 +490,13 @@ def main():
                         added+=1;db.c.commit()
         print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers),"shared_publisher_feeds_ok":shared_feeds_ok}))
         print(json.dumps({"company_calendar_candidates":len(events)-len(config.get("verified_events",[]))}))
+        from issuer_calendar import persist,pending_calendar
+        company_events=[e for e in events if e.get("symbol") in company_symbols]
+        other_events=[e for e in events if e.get("symbol") not in company_symbols]
+        persisted=persist(db,company_events,run_id,trigger,now.isoformat())
+        pending=pending_calendar(db,persisted)
+        events=other_events+pending
+        print(json.dumps({"company_events_persisted":len(persisted),"calendar_already_present":len(persisted)-len(pending)}))
         macro,macro_status=macro_events()
         events.extend(macro)
         print(json.dumps({"macro_sources":macro_status,"macro_candidates":len(macro)}))
