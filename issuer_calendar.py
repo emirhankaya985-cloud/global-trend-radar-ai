@@ -134,7 +134,8 @@ def parse_html(body,url,entry,today,legacy):
     tree.feed(body)
     nodes=list(tree.root.nodes())
     text=tree.root.text()
-    calendar_page=bool(CALENDAR.search(urlsplit(url).path))
+    path=urlsplit(url).path
+    calendar_page=bool(CALENDAR.search(path)) and not re.search(r"(?:press.release|news.release|newsroom|financial.release|release.detail)",path,re.I)
     result=[]
     links=[]
     for n in nodes:
@@ -146,7 +147,7 @@ def parse_html(body,url,entry,today,legacy):
                     if isinstance(types,str): types=[types]
                     if not any(str(t).rsplit("/",1)[-1] in ("Event","BusinessEvent") for t in types): continue
                     if re.search(r"cancel|postpon|reschedul",str(item.get("eventStatus","")),re.I): continue
-                    ds=dates(item.get("startDate",""))
+                    ds=dates(str(item.get("startDate",""))[:10])
                     if len(ds)!=1: continue
                     got=event(entry["symbol"],item.get("name"),next(iter(ds)),official_url(url,item.get("url")),today)
                     if got: result.append(got)
@@ -180,7 +181,7 @@ def parse_html(body,url,entry,today,legacy):
             ds=dates(value)
             # Machine-readable event dates are useful even when date is outside title.
             for child in n.nodes():
-                if child.tag=="time": ds.update(dates(child.attrs.get("datetime","")))
+                if child.tag=="time": ds.update(dates(str(child.attrs.get("datetime",""))[:10]))
             if len(ds)!=1: continue
             titles=[]
             for child in n.nodes():
@@ -189,7 +190,7 @@ def parse_html(body,url,entry,today,legacy):
                     if len(title)<=250: titles.append((title,official_url(url,child.attrs.get("href"))))
             # Do not synthesize an event title from unrelated surrounding text.
             if not titles: continue
-            title,target=titles[0]
+            title,target=next(((t,u) for t,u in titles if u!=url),titles[0])
             got=event(entry["symbol"],title,next(iter(ds)),target,today)
             if got: result.append(got)
     return dedupe(result),[u for _,u in sorted(set(links))],bool(calendar_page and EMPTY.search(text))
@@ -305,8 +306,7 @@ def scan_issuer(entry,metadata,legacy,parse_feed,today=None,reader=None):
 def persist(db,events,run_id,trigger,now):
     """Store verified company events; preserve initial title/URL for bridge idempotency."""
     out=[]
-    for e in dedupe(events):
-        if e.get("verified") is not True or not valid(e.get("url")): continue
+    for e in dedupe([x for x in events if isinstance(x,dict) and x.get("verified") is True and valid(x.get("url")) and all(isinstance(x.get(k),str) and x[k] for k in ("symbol","date","title"))]):
         try: day=dt.date.fromisoformat(e["date"])
         except (TypeError,ValueError,KeyError): continue
         if day<dt.date.fromisoformat(now[:10]): continue
