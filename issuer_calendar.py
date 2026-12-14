@@ -12,7 +12,7 @@ AGENT = "PrivateMarketRadar/1.0"
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 KIND = re.compile(r"\b(earnings|financial (?:results|call)|quarter(?:ly)? results|annual (?:meeting|general meeting)|(?:shareholders?|stockholders?) meeting|meeting of (?:shareholders|stockholders)|investor (?:day|meeting|event|conference|briefing)|capital markets day|monthly (?:sales|revenue)|conference|fireside chat|innovation day|webcast)\b", re.I)
 CALENDAR = re.compile(r"(?:events?|calendar|webcasts?|presentations)", re.I)
-EMPTY = re.compile(r"\b(?:no upcoming (?:investor )?events|there are no upcoming events|investor events are coming soon|no upcoming events (?:are )?(?:currently )?scheduled)\b", re.I)
+EMPTY = re.compile(r"\b(?:no upcoming (?:investor )?events|there are no upcoming events|investor events are coming soon|more events are coming soon|no upcoming events (?:are )?(?:currently )?scheduled)\b", re.I)
 MONTH = r"(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
 DATE = re.compile(r"\b(?:20\d{2}-\d{2}-\d{2}|" + MONTH + r"\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}\s+" + MONTH + r"\.?\s+20\d{2})\b", re.I)
 DENIED = {401, 403, 429, 451}
@@ -54,16 +54,19 @@ def dates(text):
                 continue
     return out
 
+def strip_controls(title):
+    return re.split(r"\s+(?:add to (?:outlook|google calendar|calendar)|listen to (?:the )?webcast|watch (?:the )?webcast|register for (?:the )?webcast|click here to (?:listen|watch)|download (?:the )?(?:presentation|transcript))\b",clean(title),maxsplit=1,flags=re.I)[0].strip()
+
 def event(symbol,title,day,url,today):
-    title=clean(title)
+    title=strip_controls(title)
     if not isinstance(day,dt.date) or not today <= day <= today+dt.timedelta(days=365): return None
     if not KIND.search(title) or len(title)>250 or not valid(url): return None
-    if re.search(r"\b(cancelled|canceled|postponed|tentative|estimated|unconfirmed)\b",title,re.I): return None
+    if re.search(r"\b(cancelled|canceled|postponed|tentative|provisional|estimated|unconfirmed)\b",title,re.I): return None
     return dict(symbol=symbol,title=title,date=day.isoformat(),url=url,verified=True)
 
 def event_key(e):
     # Earnings release and call are one calendar event on a given issuer/date.
-    title=clean(e["title"]).casefold()
+    title=strip_controls(e["title"]).casefold()
     if re.search(r"\b(earnings|financial (?:results|call)|quarter(?:ly)? results)\b",title):
         kind="earnings"
     elif re.search(r"\bmonthly (?:sales|revenue)\b",title):
@@ -77,7 +80,7 @@ def event_key(e):
 def dedupe(events):
     out={}
     for e in events:
-        out.setdefault(event_key(e),e)
+        out.setdefault(event_key(e),dict(e,title=strip_controls(e["title"])))
     return list(out.values())
 
 class Node:
@@ -169,7 +172,7 @@ def parse_html(body,url,entry,today,legacy):
                 # Prefer calendar navigation and advertised feeds, never external links.
                 rank=0 if CALENDAR.search(title) and len(title)<65 else 1 if re.search(r"rss|\.ics\b",label,re.I) else 2
                 links.append((rank,target))
-        if n.tag=="h1":
+        if n.tag in ("h1","h2"):
             result.extend(legacy(entry,[{"title":n.text(),"url":url}]))
     if calendar_page:
         for n in nodes:
@@ -178,6 +181,7 @@ def parse_html(body,url,entry,today,legacy):
             if not is_block: continue
             value=n.text()
             if not value or len(value)>700: continue
+            if re.search(r"\b(?:cancelled|canceled|postponed|provisional|tentative|estimated|unconfirmed)\b",value,re.I): continue
             ds=dates(value)
             # Machine-readable event dates are useful even when date is outside title.
             for child in n.nodes():
@@ -186,9 +190,9 @@ def parse_html(body,url,entry,today,legacy):
             titles=[]
             for child in n.nodes():
                 if child.tag in ("h2","h3","h4","h5","a","td") and KIND.search(child.text()):
-                    title=child.text()
+                    title=strip_controls(child.text())
                     if child.tag=="td":
-                        title=clean(" ".join(x if isinstance(x,str) else x.text() for x in child.children if isinstance(x,str) or x.tag not in ("a","button")))
+                        title=strip_controls(" ".join(x if isinstance(x,str) else x.text() for x in child.children if isinstance(x,str) or x.tag not in ("a","button")))
                     if not KIND.search(title): continue
                     if re.match(r"^(?:listen|watch|view|download|click|register|add to|replay|event details)\b",title,re.I): continue
                     if len(title)<=250: titles.append((title,official_url(url,child.attrs.get("href"))))
@@ -197,7 +201,15 @@ def parse_html(body,url,entry,today,legacy):
             title,target=next(((t,u) for t,u in titles if u!=url),titles[0])
             got=event(entry["symbol"],title,next(iter(ds)),target,today)
             if got: result.append(got)
-    return dedupe(result),[u for _,u in sorted(set(links))],bool(calendar_page and EMPTY.search(text))
+    state="unverified"
+    if calendar_page:
+        headings=[n.text().casefold() for n in nodes if n.tag in ("h1","h2","h3","h4")]
+        if EMPTY.search(text): state="empty_confirmed"
+        elif re.search(r"\bprovisional date\b",text,re.I): state="tentative_only"
+        elif any(x=="past events" for x in headings) and not any("upcoming events" in x for x in headings):
+            ds=dates(text)
+            if ds and max(ds)<today: state="past_only"
+    return dedupe(result),[u for _,u in sorted(set(links))],state
 
 def parse_ics(body,url,entry,today):
     body=re.sub(r"\r?\n[ \t]","",body)
@@ -265,7 +277,7 @@ def scan_issuer(entry,metadata,legacy,parse_feed,today=None,reader=None):
     visited=set()
     attempts=[]
     events=[]
-    explicit_empty=False
+    states=set()
     reached=False
     blocked=False
     while queue and len(visited)<5:
@@ -277,7 +289,7 @@ def scan_issuer(entry,metadata,legacy,parse_feed,today=None,reader=None):
             body=raw.decode("utf-8","replace")
             if "BEGIN:VCALENDAR" in body[:200]:
                 got=parse_ics(body,url,entry,today)
-                links=[]; empty=False
+                links=[]; state="unverified"
             elif re.search(r"<(?:rss|feed)\b",body[:1000],re.I):
                 rows=parse_feed(raw,{"id":"market_news","category":"finans"})
                 got=[]
@@ -285,11 +297,11 @@ def scan_issuer(entry,metadata,legacy,parse_feed,today=None,reader=None):
                     if same_host(url,row["url"]): got.extend(legacy(entry,[row]))
                 links=[]; empty=False
             else:
-                got,links,empty=parse_html(body,url,entry,today,legacy)
+                got,links,state=parse_html(body,url,entry,today,legacy)
             reached=True
             events.extend(got)
-            explicit_empty |= empty
-            attempts.append(dict(url=url,result="ok",events=len(got),explicit_empty=empty))
+            states.add(state)
+            attempts.append(dict(url=url,result="ok",events=len(got),page_state=state))
             queue.extend(x for x in links if x not in visited and x not in queue)
         except AccessDenied as exc:
             attempts.append(dict(url=url,result=str(exc)))
@@ -304,7 +316,7 @@ def scan_issuer(entry,metadata,legacy,parse_feed,today=None,reader=None):
         except Exception as exc:
             attempts.append(dict(url=url,result=type(exc).__name__))
     result=dedupe(events)
-    status=("matched" if result else "blocked" if blocked else "empty_confirmed" if explicit_empty else "empty_unverified" if reached else "unavailable" if urls else "not_configured")
+    status=("matched" if result else "blocked" if blocked else "tentative_only" if "tentative_only" in states else "empty_confirmed" if "empty_confirmed" in states else "past_only" if "past_only" in states else "empty_unverified" if reached else "unavailable" if urls else "not_configured")
     return result,status,attempts
 
 def persist(db,events,run_id,trigger,now):

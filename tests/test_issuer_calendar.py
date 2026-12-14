@@ -1,7 +1,7 @@
 import datetime as dt
 import sqlite3
 from urllib.error import HTTPError
-from issuer_calendar import parse_html, parse_ics, scan_issuer, AccessDenied, event_key, persist, pending_calendar
+from issuer_calendar import parse_html, parse_ics, scan_issuer, AccessDenied, event_key, persist, pending_calendar, dedupe
 TODAY=dt.date(2027,1,1)
 ENTRY={"symbol":"EXAM","name":"Example Corp","investor_urls":["https://investor.example.com/events"]}
 URL=ENTRY["investor_urls"][0]
@@ -77,3 +77,20 @@ def test_webcast_action_not_event_title():
     body='<table><tr><td>January 8, 2027</td><td><h3>Security Deep Dive Webcast</h3><a href="/events/webcast">Listen to webcast</a></td></tr></table>'
     events,_,_=parse_html(body,URL,ENTRY,TODAY,legacy)
     assert events[0]["title"]=="Security Deep Dive Webcast"
+
+def test_duplicate_table_and_detail_titles_are_one_event():
+    e=dict(symbol="EXAM",date="2027-01-08",title="OT Security Deep Dive Webcast",url=URL,verified=True)
+    other=dict(e,title="OT Security Deep Dive Webcast Add to Outlook Add to Google Calendar Listen to webcast")
+    assert event_key(e)==event_key(other)
+    assert dedupe([other,e])==[e]
+
+def test_provisional_event_is_not_published():
+    html='<h2>Upcoming Events</h2><table><tr><td>February 24, 2027</td><td>Q4 Earnings Results</td><td>Provisional date</td></tr></table>'
+    got,_,state=parse_html(html,URL,ENTRY,TODAY,legacy)
+    assert got==[] and state=="tentative_only"
+
+def test_past_only_page_and_coming_soon_are_distinguished():
+    html='<h2>Past Events</h2><article><h3>Investor Conference</h3><time>December 9, 2026</time></article>'
+    assert scan_issuer(ENTRY,{},legacy,feed,TODAY,lambda _:html.encode())[1]=="past_only"
+    html='<h2>Upcoming Events</h2><p>More events are coming soon.</p>'
+    assert scan_issuer(ENTRY,{},legacy,feed,TODAY,lambda _:html.encode())[1]=="empty_confirmed"
