@@ -4,7 +4,7 @@ on:
     branches: [main]
     paths: ['.github/workflows/radar.yml', 'send_digest.py', 'sources.json']
   schedule:
-    - cron: '17 * * * *'
+    - cron: '37 * * * *'
   workflow_dispatch:
     inputs:
       test_notification:
@@ -15,7 +15,16 @@ on:
         description: 'Ignore source intervals for this manual run'
         type: boolean
         default: false
+      recovery_slot:
+        description: 'UTC hour slot for an authorized Neon recovery dispatch'
+        type: string
+        default: ''
+      recovery_invocation:
+        description: 'Unique Neon recovery invocation ID'
+        type: string
+        default: ''
 permissions:
+  actions: read
   contents: read
 concurrency:
   group: radar-production
@@ -27,6 +36,9 @@ jobs:
     timeout-minutes: 4
     env:
       GITHUB_TOKEN: ${{ github.token }}
+      RADAR_ACTIONS_READ_TOKEN: ${{ github.token }}
+      RADAR_RECOVERY_SLOT: ${{ inputs.recovery_slot || '' }}
+      RADAR_RECOVERY_INVOCATION: ${{ inputs.recovery_invocation || '' }}
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
@@ -38,7 +50,32 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
+      - id: hourly
+        name: Claim durable scheduled slot
+        run: |
+          python - <<'PY'
+          import datetime as dt, os
+          from hourly_guard import claim, current_slot
+          from radar import Store
+          slot, trigger = current_slot(os.environ['GITHUB_EVENT_NAME'])
+          if slot is None:
+              print('Manual or push run: no scheduled-success record will be written.')
+              raise SystemExit(0)
+          db = Store(os.environ['DATABASE_URL'])
+          try:
+              claimed = claim(db, slot, os.environ['GITHUB_RUN_ID'], trigger,
+                              dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
+                              os.getenv('RADAR_RECOVERY_INVOCATION', ''))
+          finally:
+              db.close()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'slot={slot}', file=output)
+              print(f'claimed={str(claimed).lower()}', file=output)
+              print(f"skip_run={str(not claimed).lower()}", file=output)
+          print('Durable slot claimed.' if claimed else 'Slot already claimed; duplicate run will be skipped.')
+          PY
       - name: Collect sources
+        if: steps.hourly.outputs.skip_run != 'true'
         env:
           FORCE_REFRESH: ${{ inputs.force_refresh }}
         run: |
@@ -47,13 +84,32 @@ jobs:
           else
             python radar.py collect --require-db
           fi
-      - run: python radar.py alerts --send --require-db
+      - if: steps.hourly.outputs.skip_run != 'true'
+        run: python radar.py alerts --send --require-db
       - name: Manual notification test
-        if: github.event_name == 'workflow_dispatch' && inputs.test_notification
+        if: steps.hourly.outputs.skip_run != 'true' && github.event_name == 'workflow_dispatch' && inputs.test_notification
         run: python send_digest.py --test
       - name: Public Turkish daily and periodic reports
-        if: github.event_name != 'workflow_dispatch' || !inputs.test_notification
+        if: steps.hourly.outputs.skip_run != 'true' && (github.event_name != 'workflow_dispatch' || !inputs.test_notification)
         run: |
           if [ "$(TZ=Europe/Istanbul date +%H%M)" -ge 800 ]; then python send_digest.py; fi
-      - if: always()
+      - if: always() && steps.hourly.outputs.skip_run != 'true'
         run: python radar.py health --require-db
+      - name: Finish durable scheduled slot
+        if: always() && steps.hourly.outputs.claimed == 'true'
+        env:
+          RADAR_SLOT: ${{ steps.hourly.outputs.slot }}
+          RADAR_RUN_STATUS: ${{ job.status }}
+        run: |
+          python - <<'PY'
+          import datetime as dt, os
+          from hourly_guard import finish
+          from radar import Store
+          db = Store(os.environ['DATABASE_URL'])
+          try:
+              finish(db, os.environ['RADAR_SLOT'], os.environ['GITHUB_RUN_ID'],
+                     os.environ['RADAR_RUN_STATUS'],
+                     dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+          finally:
+              db.close()
+          PY
