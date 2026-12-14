@@ -187,6 +187,9 @@ def parse_html(body,url,entry,today,legacy):
             for child in n.nodes():
                 if child.tag in ("h2","h3","h4","h5","a","td") and KIND.search(child.text()):
                     title=child.text()
+                    if child.tag=="td":
+                        title=clean(" ".join(x if isinstance(x,str) else x.text() for x in child.children if isinstance(x,str) or x.tag not in ("a","button")))
+                    if not KIND.search(title): continue
                     if re.match(r"^(?:listen|watch|view|download|click|register|add to|replay|event details)\b",title,re.I): continue
                     if len(title)<=250: titles.append((title,official_url(url,child.attrs.get("href"))))
             # Do not synthesize an event title from unrelated surrounding text.
