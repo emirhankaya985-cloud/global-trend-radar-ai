@@ -1,13 +1,24 @@
 name: 985 Market Radar
+run-name: ${{ inputs.recovery_slot != '' && format('market-recovery/{0}', inputs.recovery_slot) || '985 Market Radar' }}
 on:
   schedule:
     - cron: '37 * * * *'
   workflow_dispatch:
+    inputs:
+      recovery_slot:
+        description: 'UTC hourly slot (Neon recovery only)'
+        required: false
+        type: string
+      recovery_invocation:
+        description: 'Neon trigger invocation ID'
+        required: false
+        type: string
   push:
     branches: [main]
     paths: ['market_news_worker.py', '.github/workflows/market-news.yml']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: market-news-production
   cancel-in-progress: false
@@ -16,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
+      RADAR_ACTIONS_READ_TOKEN: ${{ github.token }}
+      RADAR_RECOVERY_SLOT: ${{ inputs.recovery_slot }}
+      RADAR_RECOVERY_INVOCATION: ${{ inputs.recovery_invocation }}
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       MARKET_IR_SOURCES_JSON: ${{ secrets.MARKET_IR_SOURCES_JSON }}
@@ -30,4 +44,5 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m py_compile market_news_worker.py
       - name: Collect private market news
+        if: github.event_name != 'push'
         run: python market_news_worker.py

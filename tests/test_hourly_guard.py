@@ -1,0 +1,31 @@
+import sqlite3
+import pytest
+from hourly_guard import select_slot,claim,finish
+
+def test_delayed_primary_same_slot():
+    assert select_slot("schedule","2026-12-14T12:45:00Z")==("2026-12-14T12:00:00Z","schedule")
+    assert select_slot("schedule","2026-12-14T13:20:00Z")==("2026-12-14T12:00:00Z","schedule")
+
+def test_neon_slot_and_manual_exclusion():
+    assert select_slot("workflow_dispatch","2026-12-14T12:50:02Z","2026-12-14T12:00:00Z","inv-123")==("2026-12-14T12:00:00Z","neon_recovery")
+    assert select_slot("workflow_dispatch","2026-12-14T12:50:02Z")== (None,"workflow_dispatch")
+    assert select_slot("push","2026-12-14T12:50:02Z")== (None,"push")
+    with pytest.raises(ValueError):
+        select_slot("workflow_dispatch","2026-12-14T14:50:02Z","2026-12-14T12:00:00Z","inv-123")
+
+class DB:
+    def __init__(self):
+        self.c=sqlite3.connect(":memory:")
+        self.c.execute("CREATE TABLE radar_hourly_runs(slot TEXT PRIMARY KEY,run_id TEXT,trigger TEXT,status TEXT,started_at TEXT,finished_at TEXT,invocation_id TEXT)")
+    def q(self,s,p=()):return self.c.execute(s,p)
+
+def test_duplicate_guard_both_orders():
+    for first,second in (("schedule","neon_recovery"),("neon_recovery","schedule")):
+        db=DB()
+        slot="2026-12-14T12:00:00Z"
+        assert claim(db,slot,"1",first,"now")
+        assert not claim(db,slot,"2",second,"now")
+        finish(db,slot,"1","success","later")
+        assert not claim(db,slot,"3",second,"later")
+        assert db.q("SELECT run_id,status FROM radar_hourly_runs").fetchall()==[("1","success")]
+        assert claim(db,"2026-12-14T13:00:00Z","4",second,"later")
