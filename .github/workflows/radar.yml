@@ -4,8 +4,7 @@ on:
     branches: [main]
     paths: ['.github/workflows/radar.yml', 'send_digest.py', 'sources.json']
   schedule:
-    - cron: '37 * * * *'
-    - cron: '50 * * * *'
+    - cron: '20 23 14 12 *'
   workflow_dispatch:
     inputs:
       test_notification:
