@@ -1,7 +1,7 @@
 import datetime as dt
 import sqlite3
 from urllib.error import HTTPError
-from issuer_calendar import parse_html, parse_ics, scan_issuer, AccessDenied, event_key, persist
+from issuer_calendar import parse_html, parse_ics, scan_issuer, AccessDenied, event_key, persist, pending_calendar
 TODAY=dt.date(2027,1,1)
 ENTRY={"symbol":"EXAM","name":"Example Corp","investor_urls":["https://investor.example.com/events"]}
 URL=ENTRY["investor_urls"][0]
@@ -49,7 +49,7 @@ def test_neon_idempotency_contract():
     class DB:
         def __init__(self):
             self.c=sqlite3.connect(":memory:")
-            self.c.execute("CREATE TABLE radar_calendar_events(event_key TEXT PRIMARY KEY,symbol TEXT,event_date TEXT,title TEXT,url TEXT,first_seen TEXT,last_seen TEXT,run_id TEXT,trigger TEXT)")
+            self.c.execute("CREATE TABLE radar_calendar_events(event_key TEXT PRIMARY KEY,symbol TEXT,event_date TEXT,title TEXT,url TEXT,first_seen TEXT,last_seen TEXT,run_id TEXT,trigger TEXT,calendar_existing_id TEXT)")
         def q(self,sql,args=()): return self.c.execute(sql,args)
     db=DB()
     one=dict(symbol="EXAM",date="2027-01-08",title="Example Corp to Report Financial Results on January 8, 2027",url=URL,verified=True)
@@ -58,3 +58,22 @@ def test_neon_idempotency_contract():
     assert persist(db,[one],"1","schedule","2027-01-01T00:00:00Z")==[one]
     assert persist(db,[two],"2","schedule","2027-01-02T00:00:00Z")==[one]
     assert db.q("SELECT COUNT(*),MAX(run_id) FROM radar_calendar_events").fetchone()==(1,"2")
+
+def test_existing_calendar_id_prevents_second_delivery():
+    class DB:
+        def __init__(self):
+            self.c=sqlite3.connect(":memory:")
+            self.c.execute("CREATE TABLE radar_calendar_events(event_key TEXT PRIMARY KEY,symbol TEXT,event_date TEXT,title TEXT,url TEXT,first_seen TEXT,last_seen TEXT,run_id TEXT,trigger TEXT,calendar_existing_id TEXT)")
+        def q(self,sql,args=()): return self.c.execute(sql,args)
+    db=DB()
+    e=dict(symbol="EXAM",date="2027-01-08",title="Q4 Earnings Call",url=URL,verified=True)
+    events=persist(db,[e],"1","schedule","2027-01-01T00:00:00Z")
+    assert pending_calendar(db,events)==[e]
+    db.q("UPDATE radar_calendar_events SET calendar_existing_id=? WHERE event_key=?",("verified-calendar-id",event_key(e)))
+    events=persist(db,[e],"2","schedule","2027-01-02T00:00:00Z")
+    assert pending_calendar(db,events)==[]
+
+def test_webcast_action_not_event_title():
+    body='<table><tr><td>January 8, 2027</td><td><h3>Security Deep Dive Webcast</h3><a href="/events/webcast">Listen to webcast</a></td></tr></table>'
+    events,_,_=parse_html(body,URL,ENTRY,TODAY,legacy)
+    assert events[0]["title"]=="Security Deep Dive Webcast"

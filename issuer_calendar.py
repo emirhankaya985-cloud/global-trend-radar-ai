@@ -12,7 +12,7 @@ AGENT = "PrivateMarketRadar/1.0"
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 KIND = re.compile(r"\b(earnings|financial (?:results|call)|quarter(?:ly)? results|annual (?:meeting|general meeting)|(?:shareholders?|stockholders?) meeting|meeting of (?:shareholders|stockholders)|investor (?:day|meeting|event|conference|briefing)|capital markets day|monthly (?:sales|revenue)|conference|fireside chat|innovation day|webcast)\b", re.I)
 CALENDAR = re.compile(r"(?:events?|calendar|webcasts?|presentations)", re.I)
-EMPTY = re.compile(r"\b(?:no upcoming (?:investor )?events|there are no (?:upcoming )?events|investor events are coming soon|no events (?:are )?(?:currently )?scheduled)\b", re.I)
+EMPTY = re.compile(r"\b(?:no upcoming (?:investor )?events|there are no upcoming events|investor events are coming soon|no upcoming events (?:are )?(?:currently )?scheduled)\b", re.I)
 MONTH = r"(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
 DATE = re.compile(r"\b(?:20\d{2}-\d{2}-\d{2}|" + MONTH + r"\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}\s+" + MONTH + r"\.?\s+20\d{2})\b", re.I)
 DENIED = {401, 403, 429, 451}
@@ -187,6 +187,7 @@ def parse_html(body,url,entry,today,legacy):
             for child in n.nodes():
                 if child.tag in ("h2","h3","h4","h5","a","td") and KIND.search(child.text()):
                     title=child.text()
+                    if re.match(r"^(?:listen|watch|view|download|click|register|add to|replay|event details)\b",title,re.I): continue
                     if len(title)<=250: titles.append((title,official_url(url,child.attrs.get("href"))))
             # Do not synthesize an event title from unrelated surrounding text.
             if not titles: continue
@@ -318,3 +319,7 @@ def persist(db,events,run_id,trigger,now):
         out.append(dict(zip(("symbol","date","title","url"),row),verified=True))
     db.c.commit()
     return out
+
+def pending_calendar(db,events):
+    """Do not recreate events independently verified in the user calendar."""
+    return [e for e in events if not db.q("SELECT calendar_existing_id FROM radar_calendar_events WHERE event_key=?",(event_key(e),)).fetchone()[0]]

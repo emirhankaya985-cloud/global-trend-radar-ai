@@ -276,7 +276,7 @@ def scan(entry,index=None,headers=None,shared_rows=()):
                 got=official_feed(candidate)
                 official=[x for x in got if relevant(x["title"],entry)]
                 rows.extend(official)
-                events.extend(discover_events(entry,official))
+                if status.get("issuer_calendar")!="blocked": events.extend(discover_events(entry,official))
                 status["official"]="ok"
                 break
             except Exception as exc:
@@ -490,11 +490,13 @@ def main():
                         added+=1;db.c.commit()
         print(json.dumps({"configured":len(entries),"all_sources_failed":failures,"publisher_or_official_rows":matched_symbols,"discovery_matched":discovered,"inserted":added,"coverage":coverage,"sec_enabled":bool(headers),"shared_publisher_feeds_ok":shared_feeds_ok}))
         print(json.dumps({"company_calendar_candidates":len(events)-len(config.get("verified_events",[]))}))
-        from issuer_calendar import persist
+        from issuer_calendar import persist,pending_calendar
         company_events=[e for e in events if e.get("symbol") in company_symbols]
         other_events=[e for e in events if e.get("symbol") not in company_symbols]
-        events=other_events+persist(db,company_events,run_id,trigger,now.isoformat())
-        print(json.dumps({"company_events_persisted":len(events)-len(other_events)}))
+        persisted=persist(db,company_events,run_id,trigger,now.isoformat())
+        pending=pending_calendar(db,persisted)
+        events=other_events+pending
+        print(json.dumps({"company_events_persisted":len(persisted),"calendar_already_present":len(persisted)-len(pending)}))
         macro,macro_status=macro_events()
         events.extend(macro)
         print(json.dumps({"macro_sources":macro_status,"macro_candidates":len(macro)}))
