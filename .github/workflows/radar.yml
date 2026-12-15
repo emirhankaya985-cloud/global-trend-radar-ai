@@ -1,4 +1,5 @@
 name: Global Trend Radar
+run-name: ${{ inputs.recovery_slot != '' && format('neon-recovery/{0}', inputs.recovery_slot) || 'Global Trend Radar' }}
 on:
   push:
     branches: [main]
@@ -80,11 +81,15 @@ jobs:
         env:
           FORCE_REFRESH: ${{ inputs.force_refresh }}
         run: |
-          if [ "$FORCE_REFRESH" = true ]; then
-            python radar.py collect --require-db --force
-          else
-            python radar.py collect --require-db
-          fi
+          for attempt in 1 2 3; do
+            if [ "$FORCE_REFRESH" = true ]; then
+              python radar.py collect --require-db --force && exit 0
+            else
+              python radar.py collect --require-db && exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
+          exit 1
       - if: steps.hourly.outputs.skip_run != 'true'
         run: python radar.py alerts --send --require-db
       - name: Manual notification test
