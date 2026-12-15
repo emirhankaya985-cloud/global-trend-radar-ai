@@ -452,10 +452,11 @@ def main():
     entries=[dict(e,investor_urls=source_map.get(e["symbol"],e.get("investor_urls",[]))) for e in entries]
     company_entries=[e for e in entries if e["symbol"] not in {"BRENT","GOLD","XAUTRYG","KOSPI"}]
     print(json.dumps({"issuer_registry":{"companies":len(company_entries),"configured":sum(bool(e.get("investor_urls")) for e in company_entries)}}))
-    from hourly_guard import current_slot,claim,finish
+    from hourly_guard import current_slot,claim,finish,market_slot
     raw_trigger=os.getenv("GITHUB_EVENT_NAME","local")
     run_id=os.getenv("GITHUB_RUN_ID","local")
     slot,trigger=current_slot(raw_trigger)
+    slot=market_slot(slot)
     db=Store(os.environ["DATABASE_URL"])
     claimed=False
     try:
@@ -518,7 +519,7 @@ def main():
         if slot and calendar_result.get("status")!="ready": raise RuntimeError("calendar not ready")
         if claimed: finish(db,slot,run_id,"success",stamp())
     except BaseException:
-        if claimed: finish(db,slot,run_id,"failed",stamp())
+        if claimed: finish(db,slot,run_id,"failure",stamp())
         raise
     finally: db.close()
 

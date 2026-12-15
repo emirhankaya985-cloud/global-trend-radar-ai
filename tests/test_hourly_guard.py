@@ -1,6 +1,6 @@
 import sqlite3
 import pytest
-from hourly_guard import select_slot,claim,finish
+from hourly_guard import select_slot,claim,finish,market_slot
 
 def test_delayed_primary_same_slot():
     assert select_slot("schedule","2026-12-14T12:45:00Z")==("2026-12-14T12:00:00Z","schedule")
@@ -42,3 +42,20 @@ def test_failed_primary_allows_one_recovery_retry():
     assert db.q("SELECT run_id,trigger,status,invocation_id FROM radar_hourly_runs").fetchall()==[
         ("2","neon_recovery","failure","inv-123")
     ]
+
+
+def test_market_and_radar_claims_are_independent():
+    for first_market in (True, False):
+        db=DB()
+        slot='2026-12-14T12:00:00Z'
+        market=market_slot(slot)
+        assert market_slot(None) is None
+        assert market != slot
+        first, second=(market,slot) if first_market else (slot,market)
+        assert claim(db,first,'1','schedule','now')
+        finish(db,first,'1','success','later')
+        assert claim(db,second,'2','schedule','now')
+        finish(db,second,'2','success','later')
+        assert not claim(db,first,'3','neon_recovery','later')
+        assert not claim(db,second,'4','schedule','later')
+        assert db.q('SELECT COUNT(*) FROM radar_hourly_runs').fetchone()[0]==2

@@ -39,6 +39,10 @@ def current_slot(event):
     if str(info.get("id"))!=run or info.get("event")!=event or info.get("head_branch")!="main": raise ValueError("unexpected run metadata")
     return select_slot(event,info["created_at"],recovery,invocation)
 
+def market_slot(slot):
+    """Keep market collection claims separate from Global Trend Radar claims."""
+    return f"market:{slot}" if slot is not None else None
+
 def claim(db,slot,run_id,trigger,stamp,invocation=""):
     # A Neon recovery may take over one failed/cancelled primary, once only.
     changed=db.q("""
