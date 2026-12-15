@@ -1,7 +1,7 @@
 """Private, metadata-only trend collector. No article scraping or paid API."""
 import argparse, collections, datetime as dt, hashlib, html, json, os, re, sqlite3, sys, uuid
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
 from email.utils import parsedate_to_datetime
@@ -85,14 +85,22 @@ def fetch(s,last):
         url+='?'+urlencode({'q':f'is:public archived:false created:>={date} stars:>=10','per_page':20})
         headers['Accept']='application/vnd.github+json'; parser=parse_github
         if os.getenv('GITHUB_TOKEN'): headers['Authorization']='Bearer '+os.environ['GITHUB_TOKEN']
-    try:
-        with OPENER.open(Request(url,headers=headers),timeout=12) as r:
-            b=r.read(MAX_BYTES+1)
-            if len(b)>MAX_BYTES: raise ValueError('Yanıt boyut sınırı')
-            return parser(b,s),r.headers.get('ETag'),r.headers.get('Last-Modified'),'ok'
-    except HTTPError as e:
-        if e.code==304: return [],last[0],last[1],'not_modified'
-        raise ValueError('HTTP '+str(e.code)) from None
+    for hop in range(2):
+        try:
+            with OPENER.open(Request(url,headers=headers),timeout=12) as r:
+                b=r.read(MAX_BYTES+1)
+                if len(b)>MAX_BYTES: raise ValueError('Yanıt boyut sınırı')
+                return parser(b,s),r.headers.get('ETag'),r.headers.get('Last-Modified'),'ok'
+        except HTTPError as e:
+            if e.code==304 and last: return [],last[0],last[1],'not_modified'
+            if hop==0 and s['id']=='github_blog' and e.code in (301,302,307,308):
+                target=canonical(urljoin(url,e.headers.get('Location') or ''))
+                if target:
+                    p=urlsplit(target)
+                    if p.scheme=='https' and p.netloc=='github.blog' and target!=url:
+                        url=target
+                        continue
+            raise ValueError('HTTP '+str(e.code)) from None
 class Store:
     def __init__(self,url=None):
         self.pg=bool(url)
@@ -128,12 +136,22 @@ def collect(db,sources,force=False):
         try:
             rows,etag,modified,status=fetch(s,last); n=len(rows)
             added=sum(db.add(r) for r in rows)
-            db.c.commit()
+            # Item writes and their fetch audit commit together below.
         except Exception as e:
             db.c.rollback(); status='error'; added=0; err=type(e).__name__+(': '+str(e) if isinstance(e,ValueError) else '')
         db.q('INSERT INTO radar_fetches VALUES (?,?,?,?,?,?,?,?,?)',(str(uuid.uuid4()),s['id'],stamp(),status,n,added,err,etag,modified));db.c.commit()
         results.append({'source':s['id'],'status':status,'fetched':n,'inserted':added,'error':err})
     return results
+def collection_failed(db, sources, result):
+    if result:
+        return all(x['status']=='error' for x in result)
+    enabled=[s['id'] for s in sources if s['enabled']]
+    if not enabled: return True
+    for source in enabled:
+        row=db.q('SELECT status FROM radar_fetches WHERE source=? ORDER BY fetched_at DESC LIMIT 1',(source,)).fetchone()
+        if row and row[0] in ('ok','not_modified'): return False
+    return True
+
 def clusters(rows):
     groups=[]; bases=[]; by_url={}; inverted=collections.defaultdict(set)
     for r in rows:
@@ -148,13 +166,15 @@ def clusters(rows):
             for word in t: inverted[word].add(match)
         groups[match].append(r);by_url[r[3]]=match
     return groups
-def report(db,days,sources,translate=False):
-    now=dt.datetime.now(UTC); cutoff=(now-dt.timedelta(days=days)).isoformat(timespec='seconds'); prev=(now-dt.timedelta(days=2*days)).isoformat(timespec='seconds')
-    total=db.q('SELECT COUNT(*) FROM radar_items WHERE first_seen>=?',(cutoff,)).fetchone()[0]
-    rows=db.q('SELECT source,category,title,url,topic,first_seen FROM radar_items WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 5000',(cutoff,)).fetchall()
-    previous=db.q('SELECT category,COUNT(*) FROM radar_items WHERE first_seen>=? AND first_seen<? GROUP BY category',(prev,cutoff)).fetchall()
-    history=db.q('SELECT MIN(fetched_at) FROM radar_fetches WHERE status IN (?,?)',('ok','not_modified')).fetchone()[0]
-    coverage=bool(history and history<=prev);  old=dict(previous); grouped=clusters(rows); counts=collections.Counter(g[0][1] for g in grouped); raw=dict(db.q('SELECT category,COUNT(*) FROM radar_items WHERE first_seen>=? GROUP BY category',(cutoff,)).fetchall()); registry={s['id']:s for s in sources}
+def report(db,days,sources,translate=False,public_only=False,now=None):
+    now=now or dt.datetime.now(UTC); cutoff=(now-dt.timedelta(days=days)).isoformat(timespec='seconds'); prev=(now-dt.timedelta(days=2*days)).isoformat(timespec='seconds')
+    ids=tuple(s['id'] for s in sources if s['enabled']) if public_only else ()
+    scope=(' AND source IN ('+','.join('?' for _ in ids)+')') if ids else (' AND 1=0' if public_only else '')
+    total=db.q('SELECT COUNT(*) FROM radar_items WHERE first_seen>=?'+scope,(cutoff,)+ids).fetchone()[0]
+    rows=db.q('SELECT source,category,title,url,topic,first_seen FROM radar_items WHERE first_seen>=?'+scope+' ORDER BY first_seen DESC LIMIT 5000',(cutoff,)+ids).fetchall()
+    previous=db.q('SELECT category,COUNT(*) FROM radar_items WHERE first_seen>=? AND first_seen<?'+scope+' GROUP BY category',(prev,cutoff)+ids).fetchall()
+    history=db.q('SELECT MIN(fetched_at) FROM radar_fetches WHERE status IN (?,?)'+scope,('ok','not_modified')+ids).fetchone()[0]
+    coverage=bool(history and history<=prev);  old=dict(previous); grouped=clusters(rows); counts=collections.Counter(g[0][1] for g in grouped); raw=dict(db.q('SELECT category,COUNT(*) FROM radar_items WHERE first_seen>=?'+scope+' GROUP BY category',(cutoff,)+ids).fetchall()); registry={s['id']:s for s in sources}
     tr=None
     if translate:
         try:
@@ -170,7 +190,7 @@ def report(db,days,sources,translate=False):
         delta=f'{raw[cat]-old.get(cat,0):+d}' if coverage else 'yetersiz geçmiş'; lines.append(f'{cat}: {count} konu | önceki döneme göre ham kayıt değişimi: {delta}')
     if not rows: lines.append('Veri yok; fırsat veya trend çıkarılamadı.')
     for g in sorted(grouped,key=lambda x:len({r[0] for r in x}),reverse=True)[:12]:
-        r=g[0]; name=registry.get(r[0],{}); n=len({x[0] for x in g}); title=r[2]
+        r=g[0]; name=registry.get(r[0],{}); n=len({x[0].split('_')[0] for x in g}); title=r[2]
         if tr:
             try: title=tr(title,'en','tr')
             except Exception: title='[Çeviri başarısız] '+title
@@ -219,7 +239,7 @@ def main():
     db=Store(url)
     try:
         if args.command=='collect':
-            result=collect(db,sources,args.force); print(json.dumps(result,ensure_ascii=False)); return int(bool(result) and all(x['status']=='error' for x in result))
+            result=collect(db,sources,args.force); print(json.dumps(result,ensure_ascii=False)); return 2 if collection_failed(db,sources,result) else 0
         if args.command=='report':
             msg=report(db,args.days,sources,args.translate); print(msg)
             if args.send:

@@ -66,6 +66,10 @@ jobs:
               claimed = claim(db, slot, os.environ['GITHUB_RUN_ID'], trigger,
                               dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
                               os.getenv('RADAR_RECOVERY_INVOCATION', ''))
+              if not claimed:
+                  state=db.q('SELECT status FROM radar_hourly_runs WHERE slot=?',(slot,)).fetchone()
+                  if not state or state[0]!='success':
+                      raise RuntimeError('Slot exists without successful completion; not reporting success')
           finally:
               db.close()
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
@@ -80,11 +84,15 @@ jobs:
           FORCE_REFRESH: ${{ inputs.force_refresh }}
         run: |
           for attempt in 1 2 3; do
+            rc=0
             if [ "$FORCE_REFRESH" = true ]; then
-              python radar.py collect --require-db --force && exit 0
+              python radar.py collect --require-db --force || rc=$?
             else
-              python radar.py collect --require-db && exit 0
+              python radar.py collect --require-db || rc=$?
             fi
+            if [ "$rc" -eq 0 ]; then exit 0; fi
+            # Source errors respect source cooldown; only infrastructure failures retry.
+            if [ "$rc" -eq 2 ]; then exit 2; fi
             if [ "$attempt" -lt 3 ]; then sleep 10; fi
           done
           exit 1
