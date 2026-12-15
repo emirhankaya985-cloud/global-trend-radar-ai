@@ -29,3 +29,16 @@ def test_duplicate_guard_both_orders():
         assert not claim(db,slot,"3",second,"later")
         assert db.q("SELECT run_id,status FROM radar_hourly_runs").fetchall()==[("1","success")]
         assert claim(db,"2026-12-14T13:00:00Z","4",second,"later")
+
+def test_failed_primary_allows_one_recovery_retry():
+    db=DB()
+    slot="2026-12-14T12:00:00Z"
+    assert claim(db,slot,"1","schedule","now")
+    finish(db,slot,"1","failure","later")
+    assert claim(db,slot,"2","neon_recovery","retry", "inv-123")
+    finish(db,slot,"2","failure","retry-finished")
+    assert not claim(db,slot,"3","neon_recovery","again", "inv-456")
+    assert not claim(db,slot,"4","schedule","later")
+    assert db.q("SELECT run_id,trigger,status,invocation_id FROM radar_hourly_runs").fetchall()==[
+        ("2","neon_recovery","failure","inv-123")
+    ]
