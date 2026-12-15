@@ -2,9 +2,8 @@ name: Global Trend Radar
 run-name: ${{ inputs.recovery_slot != '' && format('neon-recovery/{0}', inputs.recovery_slot) || 'Global Trend Radar' }}
 on:
   schedule:
-    # Explicit hourly range preserves :37 and refreshes the GitHub cron registration.
-    - cron: '37 0-23 * * *'
-    - cron: '50 * * * *'
+    # GitHub is the primary scanner; Neon independently handles :50 recovery.
+    - cron: '37 * * * *'
   workflow_dispatch:
     inputs:
       test_notification:

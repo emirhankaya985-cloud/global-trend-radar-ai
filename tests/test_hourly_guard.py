@@ -68,3 +68,13 @@ def test_stale_primary_reclaimed_but_not_active():
     assert not claim(db,slot,'4','neon_recovery','2026-12-14T13:10:00+00:00','inv-3')
     finish(db,slot,'1','success','2026-12-14T13:11:00+00:00')
     assert db.q('SELECT run_id,status FROM radar_hourly_runs').fetchone()==('3','running')
+
+
+def test_github_workflow_registers_only_primary_hourly_schedule():
+    from pathlib import Path
+    import re
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "radar.yml"
+    text = workflow.read_text(encoding="utf-8")
+    block = text.split("  schedule:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+    crons = re.findall(r"^\s*- cron: ['\"]([^'\"]+)['\"]", block, re.M)
+    assert crons == ["37 * * * *"]
