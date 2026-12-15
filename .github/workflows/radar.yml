@@ -4,6 +4,8 @@ on:
   schedule:
     # GitHub is the primary scanner; Neon independently handles :50 recovery.
     - cron: '37 * * * *'
+    # TEMPORARY one-time schedule smoke test for 2026-12-15; remove after verification.
+    - cron: '40 13 15 12 *'
   workflow_dispatch:
     inputs:
       test_notification:
