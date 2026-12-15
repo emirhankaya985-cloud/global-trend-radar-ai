@@ -130,3 +130,13 @@ def test_items_and_fetch_audit_are_atomic(db,monkeypatch):
     with pytest.raises(sqlite3.IntegrityError): radar.collect(db,[S])
     db.c.rollback()
     assert db.q('SELECT COUNT(*) FROM radar_items').fetchone()[0]==0
+
+def test_github_blog_canonical_host_alias_dedupes(db):
+    s=dict(S,id='github_blog')
+    body=b'<rss><channel><item><title>GitHub article</title><link>https://blog.github.com/security/example/</link></item></channel></rss>'
+    parsed=radar.parse_feed(body,s)[0]
+    assert parsed['url']=='https://github.blog/security/example/'
+    existing=dict(parsed,id='existing-github-blog-item')
+    assert db.add(existing)==1
+    assert db.add(parsed)==0
+    assert db.q("SELECT COUNT(*) FROM radar_items WHERE source='github_blog'").fetchone()[0]==1
