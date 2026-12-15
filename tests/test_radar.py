@@ -140,3 +140,24 @@ def test_github_blog_canonical_host_alias_dedupes(db):
     assert db.add(existing)==1
     assert db.add(parsed)==0
     assert db.q("SELECT COUNT(*) FROM radar_items WHERE source='github_blog'").fetchone()[0]==1
+
+def test_failed_source_retries_after_bounded_hourly_cooldown(db,monkeypatch):
+    current=[dt.datetime(2026,12,15,10,0,tzinfo=dt.timezone.utc)]
+    class FakeDateTime(dt.datetime):
+        @classmethod
+        def now(cls,tz=None):
+            value=current[0]
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+    monkeypatch.setattr(radar.dt,'datetime',FakeDateTime)
+    calls=[]
+    def fail(*args):
+        calls.append(1)
+        raise OSError()
+    monkeypatch.setattr(radar,'fetch',fail)
+    source=dict(S,id='failed_six_hour_source',interval_hours=6)
+    assert radar.collect(db,[source])[0]['status']=='error'
+    current[0]+=dt.timedelta(minutes=30)
+    assert radar.collect(db,[source])==[]
+    current[0]+=dt.timedelta(minutes=31)
+    assert radar.collect(db,[source])[0]['status']=='error'
+    assert len(calls)==2

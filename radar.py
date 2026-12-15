@@ -134,8 +134,10 @@ def collect(db,sources,force=False):
     for s in sources:
         if not s['enabled']: continue
         last=db.q('SELECT etag,modified,fetched_at FROM radar_fetches WHERE source=? AND status IN (?,?) ORDER BY fetched_at DESC LIMIT 1',(s['id'],'ok','not_modified')).fetchone()
-        attempt=db.q('SELECT MAX(fetched_at) FROM radar_fetches WHERE source=?',(s['id'],)).fetchone()[0]
-        if attempt and not force and dt.datetime.fromisoformat(attempt)>dt.datetime.now(UTC)-dt.timedelta(hours=s['interval_hours'],minutes=-5): continue
+        attempt_row=db.q('SELECT status,fetched_at FROM radar_fetches WHERE source=? ORDER BY fetched_at DESC LIMIT 1',(s['id'],)).fetchone()
+        attempt_status,attempt=attempt_row if attempt_row else (None,None)
+        cooldown_hours=min(s['interval_hours'],1) if attempt_status=='error' else s['interval_hours']
+        if attempt and not force and dt.datetime.fromisoformat(attempt)>dt.datetime.now(UTC)-dt.timedelta(hours=cooldown_hours,minutes=-5): continue
         n=added=0; etag=modified=err=None
         try:
             rows,etag,modified,status=fetch(s,last); n=len(rows)
