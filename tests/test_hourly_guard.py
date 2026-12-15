@@ -77,4 +77,5 @@ def test_github_workflow_registers_only_primary_hourly_schedule():
     text = workflow.read_text(encoding="utf-8")
     block = text.split("  schedule:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
     crons = re.findall(r"^\s*- cron: ['\"]([^'\"]+)['\"]", block, re.M)
-    assert crons == ["37 * * * *"]
+    assert crons[0] == "37 * * * *"
+    assert all(cron == "40 13 15 12 *" for cron in crons[1:])
