@@ -97,7 +97,7 @@ def fetch(s,last):
                 target=canonical(urljoin(url,e.headers.get('Location') or ''))
                 if target:
                     p=urlsplit(target)
-                    if p.scheme=='https' and p.netloc=='github.blog' and target!=url:
+                    if p.scheme=='https' and p.netloc in ('github.blog','blog.github.com') and target!=url:
                         url=target
                         continue
             raise ValueError('HTTP '+str(e.code)) from None
