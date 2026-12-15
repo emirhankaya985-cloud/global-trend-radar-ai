@@ -40,8 +40,17 @@ def current_slot(event):
     return select_slot(event,info["created_at"],recovery,invocation)
 
 def claim(db,slot,run_id,trigger,stamp,invocation=""):
-    # Unique key prevents a late primary or a repeated dispatch from running twice.
-    changed=db.q("INSERT INTO radar_hourly_runs(slot,run_id,trigger,status,started_at,invocation_id) VALUES (?,?,?,'running',?,?) ON CONFLICT(slot) DO NOTHING",(slot,run_id,trigger,stamp,invocation)).rowcount
+    # A Neon recovery may take over one failed/cancelled primary, once only.
+    changed=db.q("""
+        INSERT INTO radar_hourly_runs(slot,run_id,trigger,status,started_at,invocation_id)
+        VALUES (?,?,?,'running',?,?)
+        ON CONFLICT(slot) DO UPDATE SET
+            run_id=excluded.run_id, trigger=excluded.trigger, status='running',
+            started_at=excluded.started_at, finished_at=NULL, invocation_id=excluded.invocation_id
+        WHERE excluded.trigger='neon_recovery'
+          AND radar_hourly_runs.trigger<>'neon_recovery'
+          AND radar_hourly_runs.status IN ('failure','cancelled')
+    """,(slot,run_id,trigger,stamp,invocation)).rowcount
     db.c.commit()
     return changed==1
 
