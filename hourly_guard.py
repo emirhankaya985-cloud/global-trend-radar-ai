@@ -44,7 +44,11 @@ def market_slot(slot):
     return f"market:{slot}" if slot is not None else None
 
 def claim(db,slot,run_id,trigger,stamp,invocation=""):
-    # A Neon recovery may take over one failed/cancelled primary, once only.
+    # Recovery may reclaim a stale primary after the serialized workflow timed out.
+    try:
+        stale=(dt.datetime.fromisoformat(stamp)-dt.timedelta(minutes=10)).isoformat(timespec='seconds')
+    except ValueError:
+        stale=None
     changed=db.q("""
         INSERT INTO radar_hourly_runs(slot,run_id,trigger,status,started_at,invocation_id)
         VALUES (?,?,?,'running',?,?)
@@ -53,8 +57,9 @@ def claim(db,slot,run_id,trigger,stamp,invocation=""):
             started_at=excluded.started_at, finished_at=NULL, invocation_id=excluded.invocation_id
         WHERE excluded.trigger='neon_recovery'
           AND radar_hourly_runs.trigger<>'neon_recovery'
-          AND radar_hourly_runs.status IN ('failure','cancelled')
-    """,(slot,run_id,trigger,stamp,invocation)).rowcount
+          AND (radar_hourly_runs.status IN ('failure','cancelled')
+               OR (radar_hourly_runs.status='running' AND radar_hourly_runs.started_at<=?))
+    """,(slot,run_id,trigger,stamp,invocation,stale)).rowcount
     db.c.commit()
     return changed==1
 

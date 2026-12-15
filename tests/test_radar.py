@@ -75,3 +75,57 @@ def test_google_trends_shared_link(db):
     assert 'geo=US' in rows[0]['url']
     assert sum(db.add(row) for row in rows)==2
     assert sum(db.add(row) for row in radar.parse_feed(body,s))==0
+
+def test_github_blog_bounded_redirect(monkeypatch):
+    from urllib.error import HTTPError
+    from email.message import Message
+    s=dict(S,id='github_blog',url='https://github.blog/feed/')
+    calls=[]
+    class Response:
+        headers={}
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def read(self,n): return RSS
+    def open_feed(req,**kwargs):
+        calls.append(req.full_url)
+        if len(calls)==1:
+            h=Message();h['Location']='/feed.xml'
+            raise HTTPError(req.full_url,301,'Moved',h,None)
+        return Response()
+    monkeypatch.setattr(radar.OPENER,'open',open_feed)
+    assert radar.fetch(s,None)[3]=='ok'
+    assert calls==['https://github.blog/feed/','https://github.blog/feed.xml']
+
+def test_redirect_other_host_blocked(monkeypatch):
+    from urllib.error import HTTPError
+    from email.message import Message
+    calls=[]
+    def open_feed(req,**kwargs):
+        calls.append(req.full_url)
+        h=Message();h['Location']='https://other.example/feed/'
+        raise HTTPError(req.full_url,301,'Moved',h,None)
+    monkeypatch.setattr(radar.OPENER,'open',open_feed)
+    with pytest.raises(ValueError,match='HTTP 301'):
+        radar.fetch(dict(S,id='github_blog',url='https://github.blog/feed/'),None)
+    assert len(calls)==1
+
+def test_cooldown_not_false_success(db,monkeypatch):
+    def fail(*args): raise OSError()
+    monkeypatch.setattr(radar,'fetch',fail)
+    assert radar.collection_failed(db,[S],radar.collect(db,[S]))
+    assert radar.collection_failed(db,[S],radar.collect(db,[S]))
+
+def test_public_report_excludes_other_sources(db):
+    db.add(radar.parse_feed(RSS,S)[0])
+    private=dict(S,id='private_market')
+    db.add(radar.parse_feed(ATOM,private)[0])
+    text=radar.report(db,1,[S],public_only=True)
+    assert 'AI product launch' in text
+    assert 'Retail market' not in text
+
+def test_items_and_fetch_audit_are_atomic(db,monkeypatch):
+    monkeypatch.setattr(radar,'fetch',lambda s,last:(radar.parse_feed(RSS,s),None,None,'ok'))
+    db.c.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON radar_fetches BEGIN SELECT RAISE(ABORT,'test failure'); END")
+    with pytest.raises(sqlite3.IntegrityError): radar.collect(db,[S])
+    db.c.rollback()
+    assert db.q('SELECT COUNT(*) FROM radar_items').fetchone()[0]==0

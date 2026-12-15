@@ -59,3 +59,12 @@ def test_market_and_radar_claims_are_independent():
         assert not claim(db,first,'3','neon_recovery','later')
         assert not claim(db,second,'4','schedule','later')
         assert db.q('SELECT COUNT(*) FROM radar_hourly_runs').fetchone()[0]==2
+
+def test_stale_primary_reclaimed_but_not_active():
+    db=DB(); slot='2026-12-14T12:00:00Z'
+    assert claim(db,slot,'1','schedule','2026-12-14T12:37:00+00:00')
+    assert not claim(db,slot,'2','neon_recovery','2026-12-14T12:43:00+00:00','inv-1')
+    assert claim(db,slot,'3','neon_recovery','2026-12-14T12:52:00+00:00','inv-2')
+    assert not claim(db,slot,'4','neon_recovery','2026-12-14T13:10:00+00:00','inv-3')
+    finish(db,slot,'1','success','2026-12-14T13:11:00+00:00')
+    assert db.q('SELECT run_id,status FROM radar_hourly_runs').fetchone()==('3','running')
