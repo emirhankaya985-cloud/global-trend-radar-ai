@@ -66,7 +66,13 @@ export default {
 
     const start37 = slotDate.getTime() + 37 * 60_000;
     const start50 = slotDate.getTime() + 50 * 60_000;
-    const deadline = Date.now() + 150_000;
+    // Production recovery is only authorized around the scheduled :50 window.
+    if (scheduledDate.getTime() !== start50 ||
+        Date.now() < start50 - 60_000 || Date.now() > start50 + 12 * 60_000) {
+      log("outside_recovery_window", fields);
+      return json({ ok: true, action: "skipped_outside_recovery_window", slot });
+    }
+    const deadline = Math.min(Date.now() + 150_000, start50 + 14 * 60_000);
     let decision = "no_run";
 
     while (Date.now() < deadline) {
@@ -97,7 +103,9 @@ export default {
 
       const recoveries = (data.workflow_runs || []).filter((run) =>
         run.event === "workflow_dispatch" &&
-        run.display_title === "neon-recovery/" + slot
+        run.display_title === "neon-recovery/" + slot &&
+        Date.parse(run.created_at) >= start50 - 60_000 &&
+        Date.parse(run.created_at) <= start50 + 15 * 60_000
       );
       if (recoveries.length) {
         log("recovery_already_dispatched", { ...fields, run_id: recoveries[0].id });
