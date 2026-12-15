@@ -76,7 +76,7 @@ def test_google_trends_shared_link(db):
     assert sum(db.add(row) for row in rows)==2
     assert sum(db.add(row) for row in radar.parse_feed(body,s))==0
 
-def test_github_blog_bounded_redirect(monkeypatch):
+def test_github_blog_official_cross_host_redirect(monkeypatch):
     from urllib.error import HTTPError
     from email.message import Message
     s=dict(S,id='github_blog',url='https://github.blog/feed/')
@@ -89,12 +89,13 @@ def test_github_blog_bounded_redirect(monkeypatch):
     def open_feed(req,**kwargs):
         calls.append(req.full_url)
         if len(calls)==1:
-            h=Message();h['Location']='/feed.xml'
+            h=Message();h['Location']='https://blog.github.com/feed/'
             raise HTTPError(req.full_url,301,'Moved',h,None)
         return Response()
     monkeypatch.setattr(radar.OPENER,'open',open_feed)
-    assert radar.fetch(s,None)[3]=='ok'
-    assert calls==['https://github.blog/feed/','https://github.blog/feed.xml']
+    rows,_,_,status=radar.fetch(s,None)
+    assert status=='ok' and len(rows)==1
+    assert calls==['https://github.blog/feed/','https://blog.github.com/feed/']
 
 def test_redirect_other_host_blocked(monkeypatch):
     from urllib.error import HTTPError
