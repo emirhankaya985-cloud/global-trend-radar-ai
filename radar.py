@@ -48,6 +48,10 @@ def parse_feed(body,source):
             if k=='link' and c.get('rel','alternate')=='alternate': links.append(c.get('href') or v)
             elif k not in fields: fields[k]=v
         title=clean(fields.get('title')); url=next((x for l in links if (x:=canonical(l))),None)
+        if source['id']=='github_blog' and url:
+            parsed=urlsplit(url)
+            if parsed.netloc=='blog.github.com':
+                url=urlunsplit((parsed.scheme,'github.blog',parsed.path,parsed.query,parsed.fragment))
         if not title or not url: continue
         if source['id'] in ('google_trends_us','google_trends_tr') and urlsplit(url).hostname=='trends.google.com':
             # Feed items share the same link; use a distinct official Explore link per topic/day.
