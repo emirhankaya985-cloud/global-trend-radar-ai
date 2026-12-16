@@ -125,7 +125,7 @@ class Store:
     def add(self,r):
         keys=list(r); return self.q('INSERT INTO radar_items ('+','.join(keys)+') VALUES ('+','.join('?' for _ in keys)+') ON CONFLICT DO NOTHING',tuple(r[k] for k in keys)).rowcount
     def close(self): self.c.close()
-def collect(db,sources,force=False):
+def collect(db,sources,force=False,scheduled_slot=False):
     results=[]
     if db.pg and db.q('SELECT pg_database_size(current_database())').fetchone()[0]>=700*1024*1024:
         raise RuntimeError('700 MiB koruma sınırı; veri silinmedi')
@@ -137,7 +137,14 @@ def collect(db,sources,force=False):
         attempt_row=db.q('SELECT status,fetched_at FROM radar_fetches WHERE source=? ORDER BY fetched_at DESC LIMIT 1',(s['id'],)).fetchone()
         attempt_status,attempt=attempt_row if attempt_row else (None,None)
         cooldown_hours=min(s['interval_hours'],1) if attempt_status=='error' else s['interval_hours']
-        if attempt and not force and dt.datetime.fromisoformat(attempt)>dt.datetime.now(UTC)-dt.timedelta(hours=cooldown_hours,minutes=-5): continue
+        cooldown_minutes=cooldown_hours*60-5
+        # Durable hourly claims already limit scheduled work to one run per slot.
+        # A :37 primary after the prior :50 recovery is often only 45 min later.
+        # Avoid an empty successful slot blocking the recovery; keep manual and
+        # failure cooldowns (and longer source intervals) unchanged.
+        if scheduled_slot and attempt_status in ('ok','not_modified') and s['interval_hours']==1:
+            cooldown_minutes=40
+        if attempt and not force and dt.datetime.fromisoformat(attempt)>dt.datetime.now(UTC)-dt.timedelta(minutes=cooldown_minutes): continue
         n=added=0; etag=modified=err=None
         try:
             rows,etag,modified,status=fetch(s,last); n=len(rows)
@@ -245,7 +252,7 @@ def main():
     db=Store(url)
     try:
         if args.command=='collect':
-            result=collect(db,sources,args.force); print(json.dumps(result,ensure_ascii=False)); return 2 if collection_failed(db,sources,result) else 0
+            result=collect(db,sources,args.force,scheduled_slot=bool(os.getenv('RADAR_CLAIMED_HOURLY_SLOT'))); print(json.dumps(result,ensure_ascii=False)); return 2 if collection_failed(db,sources,result) else 0
         if args.command=='report':
             msg=report(db,args.days,sources,args.translate); print(msg)
             if args.send:
