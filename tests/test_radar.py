@@ -161,3 +161,31 @@ def test_failed_source_retries_after_bounded_hourly_cooldown(db,monkeypatch):
     current[0]+=dt.timedelta(minutes=31)
     assert radar.collect(db,[source])[0]['status']=='error'
     assert len(calls)==2
+
+
+def test_scheduled_primary_after_recovery_collects_hourly_sources(db,monkeypatch):
+    current=[dt.datetime(2026,12,16,8,52,tzinfo=dt.timezone.utc)]
+    class FakeDateTime(dt.datetime):
+        @classmethod
+        def now(cls,tz=None):
+            return current[0].astimezone(tz) if tz else current[0].replace(tzinfo=None)
+    monkeypatch.setattr(radar.dt,'datetime',FakeDateTime)
+    calls=[]
+    def success(s,last):
+        calls.append(s['id'])
+        return [],None,None,'ok'
+    monkeypatch.setattr(radar,'fetch',success)
+    slow=dict(S,id='slow',interval_hours=6)
+    failed=dict(S,id='failed')
+    assert len(radar.collect(db,[S,slow],scheduled_slot=True))==2
+    def error(*args): raise OSError()
+    monkeypatch.setattr(radar,'fetch',error)
+    assert radar.collect(db,[failed],scheduled_slot=True)[0]['status']=='error'
+    monkeypatch.setattr(radar,'fetch',success)
+    current[0]+=dt.timedelta(minutes=30)
+    assert radar.collect(db,[S,slow,failed],scheduled_slot=True)==[]
+    current[0]+=dt.timedelta(minutes=15)  # 09:37 primary, prior recovery at 08:52
+    assert radar.collect(db,[S,slow,failed])==[]  # manual remains bounded
+    assert [r['source'] for r in radar.collect(db,[S,slow,failed],scheduled_slot=True)]==[S['id']]
+    assert radar.collect(db,[S,slow,failed],scheduled_slot=True)==[]  # no immediate extra request
+    assert calls==[S['id'],'slow',S['id']]

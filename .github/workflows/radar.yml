@@ -81,6 +81,7 @@ jobs:
         if: steps.hourly.outputs.skip_run != 'true'
         env:
           FORCE_REFRESH: ${{ inputs.force_refresh }}
+          RADAR_CLAIMED_HOURLY_SLOT: ${{ steps.hourly.outputs.claimed == 'true' && steps.hourly.outputs.slot || '' }}
         run: |
           for attempt in 1 2 3; do
             rc=0
