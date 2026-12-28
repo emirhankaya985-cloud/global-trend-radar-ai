@@ -1,6 +1,6 @@
 const OWNER = "emirhankaya985-cloud";
 const REPO = "global-trend-radar-ai";
-const WORKFLOW = "radar.yml";
+const TARGETS = { trend: { workflow: "radar.yml", title: "neon-recovery/" }, market: { workflow: "market-news.yml", title: "market-recovery/" } };
 const API = "https://api.github.com";
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -33,8 +33,7 @@ async function github(path, token, options = {}) {
   return response;
 }
 
-export default {
-  async fetch(request) {
+async function recoverWorkflow(request, target) {
     const invocation = request.headers.get("x-neon-trigger-invocation-id");
     if (request.method !== "POST" || !invocation) {
       return json({ error: "Neon scheduled trigger required" }, 401);
@@ -47,6 +46,15 @@ export default {
       return json({ error: "Invalid trigger payload" }, 400);
     }
 
+    // New Market fallback is bound to the existing genuine scheduled trigger only.
+    // The Neon proxy strips client-supplied x-neon-* headers; also bind the body
+    // invocation and exact configured trigger ID, per the trigger wire contract.
+    if (target === TARGETS.market &&
+        (payload?.version !== 1 || payload?.invocation_id !== invocation ||
+         payload?.trigger?.type !== "schedule" ||
+         payload?.trigger?.id !== "trigger-0cf132f5-158e-408e-9ba2-e9cf4e0c0afc")) {
+      return json({ error: "Unexpected Market trigger delivery" }, 401);
+    }
     const scheduledAt = payload?.data?.scheduled_at;
     const scheduledDate = new Date(scheduledAt);
     if (!scheduledAt || Number.isNaN(scheduledDate.getTime())) {
@@ -57,7 +65,7 @@ export default {
     slotDate.setUTCMinutes(0, 0, 0);
     const slot = isoSlot(slotDate);
     const token = process.env.GITHUB_TOKEN;
-    const fields = { slot, invocation_id: invocation };
+    const fields = { slot, invocation_id: invocation, workflow: target.workflow };
 
     if (!token) {
       log("token_missing", fields);
@@ -72,13 +80,19 @@ export default {
       log("outside_recovery_window", fields);
       return json({ ok: true, action: "skipped_outside_recovery_window", slot });
     }
-    const deadline = Math.min(Date.now() + 150_000, start50 + 14 * 60_000);
+    const endOfSlot = slotDate.getTime() + 60 * 60_000;
+    if (target === TARGETS.market && Date.now() >= endOfSlot) {
+      log("market_stale_slot", fields);
+      return json({ ok: true, action: "skipped_stale_slot", slot });
+    }
+    const deadline = Math.min(Date.now() + 150_000, start50 + 14 * 60_000,
+      target === TARGETS.market ? endOfSlot : Infinity);
     let decision = "no_run";
 
     while (Date.now() < deadline) {
       const response = await github(
         "/repos/" + OWNER + "/" + REPO +
-          "/actions/workflows/" + WORKFLOW + "/runs?branch=main&per_page=100",
+          "/actions/workflows/" + target.workflow + "/runs?branch=main&per_page=100",
         token,
       );
       if (!response.ok) {
@@ -103,7 +117,7 @@ export default {
 
       const recoveries = (data.workflow_runs || []).filter((run) =>
         run.event === "workflow_dispatch" &&
-        run.display_title === "neon-recovery/" + slot &&
+        run.display_title === target.title + slot &&
         Date.parse(run.created_at) >= start50 - 60_000 &&
         Date.parse(run.created_at) <= start50 + 15 * 60_000
       );
@@ -147,8 +161,18 @@ export default {
       await wait(10000);
     }
 
+    // Never queue a competing Market run while an accepted native run is pending.
+    if (target === TARGETS.market && decision === "waiting_for_actions") {
+      log("market_native_pending", fields);
+      return json({ ok: true, action: "skipped_native_pending", slot });
+    }
+    // Recheck before dispatch; a slow Actions API call may cross the hour.
+    if (target === TARGETS.market && Date.now() >= endOfSlot) {
+      log("market_stale_slot", fields);
+      return json({ ok: true, action: "skipped_stale_slot", slot });
+    }
     const response = await github(
-      "/repos/" + OWNER + "/" + REPO + "/actions/workflows/" + WORKFLOW + "/dispatches",
+      "/repos/" + OWNER + "/" + REPO + "/actions/workflows/" + target.workflow + "/dispatches",
       token,
       {
         method: "POST",
@@ -169,5 +193,27 @@ export default {
 
     log("recovery_dispatched", { ...fields, reason: decision });
     return json({ ok: true, action: "dispatched", reason: decision, slot });
+}
+
+export default {
+  async fetch(request) {
+    // Reuse the existing :50 Neon trigger; each workflow keeps its own durable slot.
+    // A Market failure cannot block Trend recovery or vice versa; no prior-hour replay.
+    const marketRequest = request.clone();
+    const [trend, market] = await Promise.allSettled([
+      recoverWorkflow(request, TARGETS.trend),
+      recoverWorkflow(marketRequest, TARGETS.market),
+    ]);
+    // Preserve the original Trend response/status, and record Market independently.
+    if (market.status === "rejected") {
+      log("market_recovery_unhandled", { workflow: TARGETS.market.workflow });
+    } else if (!market.value.ok) {
+      log("market_recovery_failed", { workflow: TARGETS.market.workflow, status: market.value.status });
+    }
+    if (trend.status === "rejected") {
+      log("trend_recovery_unhandled", { workflow: TARGETS.trend.workflow });
+      return json({ error: "Trend recovery failed" }, 502);
+    }
+    return trend.value;
   },
 };
